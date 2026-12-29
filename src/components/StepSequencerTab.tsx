@@ -1,5 +1,6 @@
 import React, { memo, useRef, useState } from 'react';
 import {
+  Copy,
   Download,
   FolderOpen,
   Play,
@@ -12,7 +13,7 @@ import {
   VolumeX,
   Zap,
 } from 'lucide-react';
-import { KNOB_ATTRIBUTES, NOCTURN_MIDI, PATTERN_PRESETS } from '../data/sequencerPresets';
+import { KNOB_ATTRIBUTES, NOCTURN_MIDI, PATTERN_PRESETS, STEP_LENGTHS } from '../data/sequencerPresets';
 import type {
   CrossfaderTarget,
   KnobAttribute,
@@ -20,6 +21,7 @@ import type {
   LedChaseSettings,
   SampleTrack,
   SavedPattern,
+  StepLength,
 } from '../types/sequencer';
 import { RotaryEncoder } from './RotaryEncoder';
 import { downloadTextFile, formatHexByte } from '../utils/mappingEngine';
@@ -29,8 +31,11 @@ interface StepSequencerTabProps {
   tracks: SampleTrack[];
   selectedSample: number;
   selectedAttrIndex: number;
+  activePage: number; // 0..3 (16 steps per page)
+  followPlayhead: boolean;
+  shiftActive: boolean;
   isPlaying: boolean;
-  currentStep: number; // -1 when stopped, 0..15 while running
+  currentStep: number; // global step 0..63, -1 when stopped
   sweepStep: number; // -1 idle, 0..15 during Test LED Sweep
   bpm: number;
   swing: number;
@@ -46,6 +51,12 @@ interface StepSequencerTabProps {
   onTogglePlay: () => void;
   onSelectSample: (index: number, triggerSound?: boolean) => void;
   onSelectAttrIndex: (index: number) => void;
+  onSelectPage: (page: number) => void;
+  onSetTrackLength: (trackIndex: number, length: StepLength) => void;
+  onSetAllTracksLength: (length: StepLength) => void;
+  onCopyPageToNext: (trackIndex: number, page: number) => void;
+  onToggleFollowPlayhead: () => void;
+  onToggleShift: () => void;
   onKnobParamChange: (trackIndex: number, attr: KnobAttribute, value: number, delta: number) => void;
   onKnobTouchChange: (trackIndex: number, touched: boolean) => void;
   onToggleStep: (trackIndex: number, stepIndex: number) => void;
@@ -86,10 +97,15 @@ const CHASE_MODES: Array<{ id: LedChaseMode; label: string }> = [
   { id: 'off', label: 'Off' },
 ];
 
+const lengthToDialVal = (len: StepLength): number => (len === 16 ? 0 : len === 32 ? 64 : 127);
+
 const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
   tracks,
   selectedSample,
   selectedAttrIndex,
+  activePage,
+  followPlayhead,
+  shiftActive,
   isPlaying,
   currentStep,
   sweepStep,
@@ -107,6 +123,12 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
   onTogglePlay,
   onSelectSample,
   onSelectAttrIndex,
+  onSelectPage,
+  onSetTrackLength,
+  onSetAllTracksLength,
+  onCopyPageToNext,
+  onToggleFollowPlayhead,
+  onToggleShift,
   onKnobParamChange,
   onKnobTouchChange,
   onToggleStep,
@@ -135,13 +157,30 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
   const fileInputsRef = useRef<(HTMLInputElement | null)[]>([]);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const [showVelocityLane, setShowVelocityLane] = useState<boolean>(true);
+  const [matrixView, setMatrixView] = useState<'page' | 'all'>('page');
   const [patternName, setPatternName] = useState<string>('');
   const [draggingVelStep, setDraggingVelStep] = useState<number | null>(null);
 
   const activeTrack = tracks[selectedSample];
   const activeAttr = KNOB_ATTRIBUTES[selectedAttrIndex];
-  const speedDialLedValue = Math.round((selectedAttrIndex / (KNOB_ATTRIBUTES.length - 1)) * 127);
-  const visiblePlayhead = sweepStep >= 0 ? sweepStep : isPlaying ? currentStep : -1;
+  const pageOffset = activePage * 16;
+  const maxPagesForActive = activeTrack.stepLength / 16; // 1, 2, or 4
+  const maxLoopLength = Math.max(...tracks.map((t) => t.stepLength)) as StepLength;
+
+  // Compute active track's local step within its own loop length
+  const activeTrackStep = isPlaying && currentStep >= 0 ? currentStep % activeTrack.stepLength : -1;
+  const activeTrackPlayingPage = activeTrackStep >= 0 ? Math.floor(activeTrackStep / 16) : -1;
+  const visibleLocalPlayhead =
+    sweepStep >= 0
+      ? sweepStep
+      : activeTrackStep >= pageOffset && activeTrackStep < pageOffset + 16
+        ? activeTrackStep - pageOffset
+        : -1;
+
+  const speedDialDisplayVal = shiftActive
+    ? lengthToDialVal(activeTrack.stepLength)
+    : Math.round((selectedAttrIndex / (KNOB_ATTRIBUTES.length - 1)) * 127);
+
   const outStatusHex = formatHexByte(0xb0 | Math.max(0, Math.min(15, chaseSettings.midiOutChannel - 1)));
 
   const exportSequencerConfig = () => {
@@ -169,11 +208,25 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
     setPatternName('');
   };
 
-  const updateVelocityFromPointer = (stepIdx: number, e: React.PointerEvent<HTMLDivElement>) => {
+  const updateVelocityFromPointer = (globalStepIdx: number, e: React.PointerEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const ratio = 1 - (e.clientY - rect.top) / rect.height;
     const clamped = Math.max(12, Math.min(127, Math.round(ratio * 127)));
-    onVelocityChange(selectedSample, stepIdx, clamped);
+    onVelocityChange(selectedSample, globalStepIdx, clamped);
+  };
+
+  const handleShiftButtonPress = (btnIdx: number) => {
+    if (btnIdx >= 0 && btnIdx < 4) {
+      if (btnIdx < maxPagesForActive) onSelectPage(btnIdx);
+      return;
+    }
+    if (btnIdx === 7) {
+      onToggleFollowPlayhead();
+      return;
+    }
+    if (btnIdx === 13) onSetTrackLength(selectedSample, 16);
+    if (btnIdx === 14) onSetTrackLength(selectedSample, 32);
+    if (btnIdx === 15) onSetTrackLength(selectedSample, 64);
   };
 
   return (
@@ -195,7 +248,7 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
           </button>
 
           <div className="px-3 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 font-mono tabular-nums text-sm text-zinc-100 whitespace-nowrap shrink-0">
-            Step {visiblePlayhead >= 0 ? String(visiblePlayhead + 1).padStart(2, '0') : '--'} / 16
+            Step {activeTrackStep >= 0 ? String(activeTrackStep + 1).padStart(2, '0') : '--'} / {activeTrack.stepLength}
           </div>
 
           <label className="flex items-center gap-2 text-xs text-zinc-300 whitespace-nowrap shrink-0">
@@ -258,7 +311,7 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
           <div className="space-y-0.5">
             <h3 className="text-sm font-semibold text-zinc-100">Saved Patterns</h3>
             <p className="text-xs text-zinc-400">
-              Saves all 8 tracks, steps, velocities, ADSR/FX settings, BPM, and swing locally in your browser.
+              Saves all 8 tracks (16/32/64 step lengths, steps, velocities, ADSR/FX settings), BPM, and swing locally in your browser.
             </p>
           </div>
 
@@ -352,7 +405,7 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
         )}
       </div>
 
-      {/* Main Hardware Surface: Speed Dial + 8 Sample Knobs + 16 Steps + Velocity */}
+      {/* Main Hardware Surface: Speed Dial (with SHIFT) + 8 Sample Knobs + 16 Steps + Velocity */}
       <div className="rounded-2xl bg-zinc-900 border border-zinc-800 p-5 md:p-6 space-y-6">
         {/* Selected Sample + Speed Dial Attribute Header */}
         <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-zinc-800">
@@ -366,7 +419,9 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                 K{activeTrack.index + 1} · {activeTrack.customSampleName ?? activeTrack.name}
               </h2>
               <span className="text-sm font-mono tabular-nums text-amber-400">
-                {activeAttr.label}: {activeAttr.formatValue(activeTrack.params[activeAttr.key])}
+                {shiftActive
+                  ? `SHIFT · Length ${activeTrack.stepLength} steps`
+                  : `${activeAttr.label}: ${activeAttr.formatValue(activeTrack.params[activeAttr.key])}`}
               </span>
             </div>
           </div>
@@ -376,7 +431,7 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
               type="button"
               onClick={onSyncAllLeds}
               className="text-xs font-medium px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition-colors whitespace-nowrap shrink-0"
-              title="Clear all 16 Nocturn button LEDs, then light active steps + sync knob rings"
+              title="Clear all 16 Nocturn button LEDs, then light active page steps + sync knob rings"
             >
               Sync LEDs
             </button>
@@ -401,12 +456,18 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
         {/* Speed Dial 8-Attribute Bar */}
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
-            <span>Speed Dial Knob Attribute (CC {NOCTURN_MIDI.speedDialIn} / LED Ring CC {NOCTURN_MIDI.speedDialOut})</span>
-            <span className="text-zinc-500">{activeAttr.description}</span>
+            <span>
+              {shiftActive
+                ? 'SHIFT active: Rotate Speed Dial (CC 74) or tap B14/B15/B16 to set 16 / 32 / 64 steps; B1–B4 jump pages'
+                : `Speed Dial Knob Attribute (CC ${NOCTURN_MIDI.speedDialIn} / LED Ring CC ${NOCTURN_MIDI.speedDialOut})`}
+            </span>
+            <span className="text-zinc-500">
+              {shiftActive ? 'Hold Speed Dial Push (CC 81) on hardware for SHIFT' : activeAttr.description}
+            </span>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-1.5">
             {KNOB_ATTRIBUTES.map((attr, idx) => {
-              const active = idx === selectedAttrIndex;
+              const active = !shiftActive && idx === selectedAttrIndex;
               return (
                 <button
                   key={attr.key}
@@ -447,14 +508,14 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                     className={`w-full text-center text-xs font-semibold truncate px-1 py-0.5 rounded transition-colors ${
                       isSelected ? 'text-amber-300' : 'text-zinc-300 hover:text-zinc-100'
                     }`}
-                    title={`Select K${track.index + 1} (${track.customSampleName ?? track.name}) — clears & updates Nocturn LEDs`}
+                    title={`Select K${track.index + 1} (${track.customSampleName ?? track.name}) — ${track.stepLength} steps`}
                   >
                     K{track.index + 1} · {track.customSampleName ? track.customSampleName.replace(/\.[^.]+$/, '') : track.name}
                   </button>
 
                   <RotaryEncoder
                     label={activeAttr.shortLabel}
-                    sublabel={activeAttr.formatValue(midiVal)}
+                    sublabel={`${activeAttr.formatValue(midiVal)} · ${track.stepLength}st`}
                     value={midiVal}
                     touched={isSelected}
                     onChange={(nextVal, delta) => {
@@ -519,47 +580,171 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
             })}
           </div>
 
-          {/* Speed Dial Column */}
-          <div className="rounded-xl bg-zinc-950 border border-zinc-800 p-4 flex flex-col items-center justify-between gap-3">
-            <div className="text-xs font-medium text-zinc-300 text-center">
-              Speed Dial · {selectedAttrIndex + 1} / {KNOB_ATTRIBUTES.length}
+          {/* Speed Dial Column (doubles as SHIFT length selector!) */}
+          <div
+            className={`rounded-xl border p-4 flex flex-col items-center justify-between gap-3 transition-colors ${
+              shiftActive
+                ? 'bg-cyan-950/30 border-cyan-400'
+                : 'bg-zinc-950 border-zinc-800'
+            }`}
+          >
+            <div className="text-xs font-medium text-zinc-200 text-center">
+              {shiftActive
+                ? `SHIFT · ${activeTrack.stepLength} Steps`
+                : `Speed Dial · ${selectedAttrIndex + 1} / ${KNOB_ATTRIBUTES.length}`}
             </div>
 
             <RotaryEncoder
-              label={activeAttr.shortLabel}
-              sublabel={`CC ${NOCTURN_MIDI.speedDialIn} / Out ${NOCTURN_MIDI.speedDialOut}`}
-              value={speedDialLedValue}
-              touched={speedDialTouched}
+              label={shiftActive ? `${activeTrack.stepLength} ST` : activeAttr.shortLabel}
+              sublabel={shiftActive ? 'Turn: 16 / 32 / 64' : `CC ${NOCTURN_MIDI.speedDialIn} / Out ${NOCTURN_MIDI.speedDialOut}`}
+              value={speedDialDisplayVal}
+              touched={speedDialTouched || shiftActive}
               onChange={onSpeedDialChange}
               onTouchChange={onSpeedDialTouch}
               size="lg"
-              accentColor="cyan"
+              accentColor={shiftActive ? 'amber' : 'cyan'}
             />
+
+            <div className="w-full space-y-1.5">
+              <button
+                type="button"
+                onClick={onToggleShift}
+                aria-pressed={shiftActive}
+                className={`w-full py-1.5 px-3 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                  shiftActive
+                    ? 'bg-cyan-400 text-zinc-950 border-cyan-300'
+                    : 'bg-zinc-900 border-zinc-700 text-cyan-300 hover:border-cyan-400/70'
+                }`}
+                title="Toggle SHIFT mode (or hold physical Speed Dial Push CC 81 on Nocturn)"
+              >
+                {shiftActive ? 'SHIFT Active (Done)' : 'SHIFT · Steps & Pages'}
+              </button>
+
+              <button
+                type="button"
+                onPointerDown={() => onSpeedDialButton(true)}
+                onPointerUp={() => onSpeedDialButton(false)}
+                onPointerLeave={() => {
+                  if (speedDialButton) onSpeedDialButton(false);
+                }}
+                className={`w-full py-1.5 px-3 rounded-lg text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                  speedDialButton
+                    ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                    : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Tap: {isPlaying ? 'Stop' : 'Play'} · Hold: SHIFT
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Length (16/32/64), Page Selector (1-4), Follow Playhead */}
+        <div className="rounded-xl bg-zinc-950 border border-zinc-800 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-zinc-400">
+              K{activeTrack.index + 1} Length
+            </span>
+            <div className="flex items-center gap-1 p-0.5 rounded-lg bg-zinc-900 border border-zinc-800">
+              {STEP_LENGTHS.map((len) => (
+                <button
+                  key={len}
+                  type="button"
+                  onClick={() => onSetTrackLength(selectedSample, len)}
+                  className={`px-3 py-1 rounded-md font-mono font-semibold transition-colors whitespace-nowrap ${
+                    activeTrack.stepLength === len
+                      ? 'bg-amber-500 text-zinc-950'
+                      : 'text-zinc-400 hover:text-zinc-100'
+                  }`}
+                >
+                  {len}
+                </button>
+              ))}
+            </div>
 
             <button
               type="button"
-              onPointerDown={() => onSpeedDialButton(true)}
-              onPointerUp={() => onSpeedDialButton(false)}
-              onPointerLeave={() => {
-                if (speedDialButton) onSpeedDialButton(false);
-              }}
-              className={`w-full py-2 px-3 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-                speedDialButton
-                  ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
-                  : 'bg-zinc-900 border-zinc-700 text-zinc-200 hover:border-zinc-500'
-              }`}
+              onClick={() => onSetAllTracksLength(activeTrack.stepLength)}
+              className="text-xs px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 whitespace-nowrap"
+              title="Apply this step length to all 8 sample lanes"
             >
-              Push: {isPlaying ? 'Stop' : 'Play'} (CC {NOCTURN_MIDI.speedDialButtonIn})
+              Apply {activeTrack.stepLength} to All
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-zinc-400">Page</span>
+            <div className="flex items-center gap-1 p-0.5 rounded-lg bg-zinc-900 border border-zinc-800">
+              {[0, 1, 2, 3].map((p) => {
+                const enabled = p < maxPagesForActive;
+                const isSelectedPage = activePage === p;
+                const isPlayingHere = isPlaying && activeTrackPlayingPage === p;
+                return (
+                  <button
+                    key={p}
+                    type="button"
+                    disabled={!enabled}
+                    onClick={() => onSelectPage(p)}
+                    className={`px-2.5 py-1 rounded-md font-mono transition-colors whitespace-nowrap relative ${
+                      !enabled
+                        ? 'text-zinc-700 cursor-not-allowed'
+                        : isSelectedPage
+                          ? 'bg-zinc-700 text-zinc-100 font-semibold'
+                          : 'text-zinc-400 hover:text-zinc-100'
+                    }`}
+                  >
+                    {p * 16 + 1}–{p * 16 + 16}
+                    {isPlayingHere && (
+                      <span className="absolute inset-x-1 bottom-0.5 h-0.5 rounded-full bg-amber-400" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {maxPagesForActive > 1 && (
+              <button
+                type="button"
+                onClick={() => onCopyPageToNext(selectedSample, activePage)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 whitespace-nowrap"
+                title="Duplicate the visible 16 steps into the next page"
+              >
+                <Copy className="w-3 h-3" />
+                Copy → Next
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onToggleFollowPlayhead}
+              aria-pressed={followPlayhead}
+              className={`px-2.5 py-1 rounded-md border text-xs font-medium whitespace-nowrap transition-colors ${
+                followPlayhead
+                  ? 'bg-cyan-500/15 border-cyan-400/60 text-cyan-200'
+                  : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+              }`}
+              title="Automatically flip Nocturn's 16 physical LEDs to follow the playing page"
+            >
+              Follow: {followPlayhead ? 'On' : 'Off'}
             </button>
           </div>
         </div>
 
-        {/* 16 Step Buttons (B1–B16) */}
-        <div className="space-y-3 pt-2">
+        {/* 16 Physical Step Buttons (B1–B16) — or SHIFT Overlay */}
+        <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="text-zinc-400">
-              16 Step Buttons for <strong className="text-zinc-100">K{activeTrack.index + 1} {activeTrack.customSampleName ?? activeTrack.name}</strong>{' '}
-              (CC {NOCTURN_MIDI.buttonInBase}–{NOCTURN_MIDI.buttonInBase + 15})
+              {shiftActive ? (
+                <span className="text-cyan-300 font-medium">
+                  SHIFT Overlay — B1–B4: Jump Page · B8: Follow Playhead · B14/B15/B16: Length 16 / 32 / 64
+                </span>
+              ) : (
+                <>
+                  Showing steps <strong className="text-zinc-100">{pageOffset + 1}–{pageOffset + 16}</strong> of{' '}
+                  <strong className="text-zinc-100">{activeTrack.stepLength}</strong> for{' '}
+                  <strong className="text-zinc-100">K{activeTrack.index + 1} {activeTrack.customSampleName ?? activeTrack.name}</strong>
+                </>
+              )}
             </span>
 
             <div className="flex flex-wrap items-center gap-3">
@@ -572,7 +757,7 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
               </button>
 
               <span className="font-mono tabular-nums text-zinc-500">
-                {activeTrack.steps.filter(Boolean).length} active steps
+                {activeTrack.steps.slice(0, activeTrack.stepLength).filter(Boolean).length} active steps
               </span>
             </div>
           </div>
@@ -580,11 +765,70 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
             {BEAT_GROUPS.map((group, groupIdx) => (
               <div key={groupIdx} className="grid grid-cols-4 gap-2">
-                {group.map((stepIdx) => {
-                  const isOn = activeTrack.steps[stepIdx];
-                  const velocity = activeTrack.velocities[stepIdx] ?? 96;
-                  const isCurrent = visiblePlayhead === stepIdx;
-                  const isQuarter = stepIdx % 4 === 0;
+                {group.map((localIdx) => {
+                  const globalIdx = pageOffset + localIdx;
+
+                  if (shiftActive) {
+                    const isPageBtn = localIdx < 4;
+                    const pageEnabled = localIdx < maxPagesForActive;
+                    const isSelectedPage = isPageBtn && activePage === localIdx;
+                    const isFollowBtn = localIdx === 7;
+                    const isLenBtn = localIdx >= 13;
+                    const lenMap: Record<number, StepLength> = { 13: 16, 14: 32, 15: 64 };
+                    const isActiveLen = isLenBtn && activeTrack.stepLength === lenMap[localIdx];
+
+                    let shiftLabel = `B${localIdx + 1}`;
+                    let shiftSub = '—';
+                    let btnClass = 'bg-zinc-950 border-zinc-900 text-zinc-700 cursor-default';
+                    let ledClass = 'bg-zinc-900';
+
+                    if (isPageBtn) {
+                      shiftLabel = `P${localIdx + 1}`;
+                      shiftSub = `${localIdx * 16 + 1}–${localIdx * 16 + 16}`;
+                      if (!pageEnabled) {
+                        btnClass = 'bg-zinc-950 border-zinc-800/50 text-zinc-700 cursor-not-allowed';
+                      } else if (isSelectedPage) {
+                        btnClass = 'bg-cyan-400/25 border-cyan-300 text-cyan-100';
+                        ledClass = 'bg-cyan-300';
+                      } else {
+                        btnClass = 'bg-zinc-900 border-cyan-500/40 text-cyan-300 hover:border-cyan-300';
+                        ledClass = 'bg-cyan-700';
+                      }
+                    } else if (isFollowBtn) {
+                      shiftLabel = 'FLW';
+                      shiftSub = followPlayhead ? 'ON' : 'OFF';
+                      btnClass = followPlayhead
+                        ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                        : 'bg-zinc-900 border-zinc-700 text-zinc-300 hover:border-zinc-500';
+                      ledClass = followPlayhead ? 'bg-emerald-400' : 'bg-zinc-700';
+                    } else if (isLenBtn) {
+                      const lenVal = lenMap[localIdx];
+                      shiftLabel = `${lenVal}`;
+                      shiftSub = 'STEPS';
+                      btnClass = isActiveLen
+                        ? 'bg-amber-400/25 border-amber-300 text-amber-100'
+                        : 'bg-zinc-900 border-amber-500/40 text-amber-300 hover:border-amber-300';
+                      ledClass = isActiveLen ? 'bg-amber-300' : 'bg-amber-800';
+                    }
+
+                    return (
+                      <button
+                        key={localIdx}
+                        type="button"
+                        onClick={() => handleShiftButtonPress(localIdx)}
+                        className={`min-h-[84px] rounded-xl border flex flex-col items-center justify-between py-2 px-1 select-none ${btnClass}`}
+                      >
+                        <span className={`w-6 h-1.5 rounded-full ${ledClass}`} />
+                        <span className="font-mono text-sm font-semibold">{shiftLabel}</span>
+                        <span className="font-mono text-[9px] opacity-85">{shiftSub}</span>
+                      </button>
+                    );
+                  }
+
+                  const isOn = activeTrack.steps[globalIdx];
+                  const velocity = activeTrack.velocities[globalIdx] ?? 96;
+                  const isCurrent = visibleLocalPlayhead === localIdx;
+                  const isQuarter = localIdx % 4 === 0;
 
                   const chaseOffOnlySkip = chaseSettings.mode === 'offOnly' && isOn;
                   const showChase = isCurrent && chaseSettings.mode !== 'off' && !chaseOffOnlySkip;
@@ -610,17 +854,17 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
 
                   return (
                     <button
-                      key={stepIdx}
+                      key={localIdx}
                       type="button"
-                      onClick={() => onToggleStep(selectedSample, stepIdx)}
-                      aria-label={`Step ${stepIdx + 1} ${isOn ? 'on' : 'off'}`}
+                      onClick={() => onToggleStep(selectedSample, globalIdx)}
+                      aria-label={`Step ${globalIdx + 1} ${isOn ? 'on' : 'off'}`}
                       aria-pressed={isOn}
                       className={`min-h-[84px] rounded-xl border flex flex-col items-center justify-between py-2 px-1 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${btnStyle}`}
                     >
                       <span className={`w-6 h-1.5 rounded-full ${ledStyle}`} />
                       <div className="flex flex-col items-center leading-tight">
                         <span className="font-mono tabular-nums text-sm font-semibold">
-                          {stepIdx + 1}
+                          {globalIdx + 1}
                         </span>
                         {isOn && (
                           <span className="font-mono tabular-nums text-[10px] opacity-85">
@@ -636,7 +880,7 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                           />
                         </div>
                         <div className={`text-[9px] font-mono text-center ${isQuarter ? 'opacity-90' : 'opacity-60'}`}>
-                          {isQuarter ? `Beat ${groupIdx + 1}` : `CC ${NOCTURN_MIDI.buttonInBase + stepIdx}`}
+                          {isQuarter ? `Bar ${activePage + 1}.${groupIdx + 1}` : `CC ${NOCTURN_MIDI.buttonInBase + localIdx}`}
                         </div>
                       </div>
                     </button>
@@ -646,41 +890,45 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
             ))}
           </div>
 
-          {/* Per-Step Velocity Lane */}
-          {showVelocityLane && (
+          {/* Per-Step Velocity Lane for Active Page */}
+          {showVelocityLane && !shiftActive && (
             <div className="rounded-xl bg-zinc-950 border border-zinc-800 p-3 space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
-                <span>Per-Step Velocity (drag bars to set 12–127)</span>
+                <span>
+                  Per-Step Velocity · Steps {pageOffset + 1}–{pageOffset + 16} (drag bars 12–127)
+                </span>
                 <span className="font-mono text-[11px] text-zinc-500">
                   Arrow Up / Down adjusts focused bar
                 </span>
               </div>
 
               <div className="grid gap-1.5" style={{ gridTemplateColumns: 'repeat(16, minmax(0, 1fr))' }}>
-                {activeTrack.steps.map((isOn, stepIdx) => {
-                  const vel = activeTrack.velocities[stepIdx] ?? 96;
+                {Array.from({ length: 16 }, (_, localIdx) => {
+                  const globalIdx = pageOffset + localIdx;
+                  const isOn = activeTrack.steps[globalIdx];
+                  const vel = activeTrack.velocities[globalIdx] ?? 96;
                   const pct = Math.round((vel / 127) * 100);
                   return (
-                    <div key={stepIdx} className="flex flex-col items-center gap-1 select-none min-w-0">
+                    <div key={localIdx} className="flex flex-col items-center gap-1 select-none min-w-0">
                       <div
                         role="slider"
                         tabIndex={0}
-                        aria-label={`Step ${stepIdx + 1} velocity`}
+                        aria-label={`Step ${globalIdx + 1} velocity`}
                         aria-valuemin={12}
                         aria-valuemax={127}
                         aria-valuenow={vel}
                         onPointerDown={(e) => {
                           e.currentTarget.setPointerCapture(e.pointerId);
-                          setDraggingVelStep(stepIdx);
-                          updateVelocityFromPointer(stepIdx, e);
+                          setDraggingVelStep(globalIdx);
+                          updateVelocityFromPointer(globalIdx, e);
                         }}
                         onPointerMove={(e) => {
-                          if (draggingVelStep === stepIdx) {
-                            updateVelocityFromPointer(stepIdx, e);
+                          if (draggingVelStep === globalIdx) {
+                            updateVelocityFromPointer(globalIdx, e);
                           }
                         }}
                         onPointerUp={(e) => {
-                          if (draggingVelStep === stepIdx) {
+                          if (draggingVelStep === globalIdx) {
                             try {
                               e.currentTarget.releasePointerCapture(e.pointerId);
                             } catch {
@@ -692,14 +940,14 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                         onKeyDown={(e) => {
                           if (e.key === 'ArrowUp') {
                             e.preventDefault();
-                            onVelocityChange(selectedSample, stepIdx, Math.min(127, vel + 6));
+                            onVelocityChange(selectedSample, globalIdx, Math.min(127, vel + 6));
                           } else if (e.key === 'ArrowDown') {
                             e.preventDefault();
-                            onVelocityChange(selectedSample, stepIdx, Math.max(12, vel - 6));
+                            onVelocityChange(selectedSample, globalIdx, Math.max(12, vel - 6));
                           }
                         }}
                         className="w-full h-14 rounded-md bg-zinc-900 border border-zinc-800 relative flex items-end cursor-ns-resize overflow-hidden focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400"
-                        title={`Step ${stepIdx + 1}: velocity ${vel}`}
+                        title={`Step ${globalIdx + 1}: velocity ${vel}`}
                       >
                         <div
                           className={`w-full ${isOn ? 'bg-amber-500' : 'bg-zinc-700/70'}`}
@@ -709,7 +957,7 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                           {vel}
                         </span>
                       </div>
-                      <span className="text-[9px] font-mono text-zinc-500">{stepIdx + 1}</span>
+                      <span className="text-[9px] font-mono text-zinc-500">{globalIdx + 1}</span>
                     </div>
                   );
                 })}
@@ -864,7 +1112,7 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                 }
                 className="rounded border-zinc-600 bg-zinc-950 accent-amber-400"
               />
-              <span>Auto-match incoming Nocturn MIDI channel (fixes 0-idx 13 → Ch 14 / 0xBD)</span>
+              <span>Auto-match incoming Nocturn MIDI channel (0-idx 13 → Ch 14 / 0xBD)</span>
             </label>
           </div>
         </div>
@@ -911,25 +1159,53 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
         </div>
       </div>
 
-      {/* Full 8 x 16 Pattern Matrix Overview */}
+      {/* Full 8-Lane Pattern Matrix Overview (Active Page 16 or Full Loop up to 64) */}
       <div className="rounded-xl bg-zinc-900 border border-zinc-800 overflow-hidden">
         <div className="px-4 py-3 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold text-zinc-100">All 8 Sample Lanes</h3>
-          <span className="text-xs text-zinc-400">
-            Click any lane to select it and push its 16 steps to the Nocturn LEDs.
-          </span>
+          <div className="flex items-center gap-3">
+            <h3 className="text-sm font-semibold text-zinc-100">All 8 Sample Lanes</h3>
+            <span className="text-xs font-mono text-zinc-500">
+              Max loop: {maxLoopLength} steps
+            </span>
+          </div>
+          <div className="flex items-center gap-1 p-0.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs">
+            <button
+              type="button"
+              onClick={() => setMatrixView('page')}
+              className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                matrixView === 'page' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Page {activePage + 1} ({pageOffset + 1}–{pageOffset + 16})
+            </button>
+            <button
+              type="button"
+              onClick={() => setMatrixView('all')}
+              className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                matrixView === 'all' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Full {maxLoopLength} Steps
+            </button>
+          </div>
         </div>
 
         <div className="overflow-x-auto">
-          <div className="min-w-[780px] p-3 space-y-1.5">
+          <div className={matrixView === 'all' && maxLoopLength > 16 ? 'min-w-[980px] p-3 space-y-1.5' : 'min-w-[780px] p-3 space-y-1.5'}>
             {tracks.map((track) => {
               const isSelected = track.index === selectedSample;
+              const startIdx = matrixView === 'page' ? pageOffset : 0;
+              const colCount = matrixView === 'page' ? 16 : maxLoopLength;
+              const trackLocalStep = isPlaying && currentStep >= 0 ? currentStep % track.stepLength : -1;
+
               return (
                 <div
                   key={track.index}
-                  className={`grid grid-cols-[170px_repeat(16,minmax(0,1fr))] gap-1 items-center rounded-lg p-1 ${
-                    isSelected ? 'bg-zinc-800/70' : ''
-                  }`}
+                  className="grid gap-1 items-center rounded-lg p-1"
+                  style={{
+                    gridTemplateColumns: `186px repeat(${colCount}, minmax(0, 1fr))`,
+                    backgroundColor: isSelected ? 'rgba(39, 39, 42, 0.7)' : 'transparent',
+                  }}
                 >
                   <button
                     type="button"
@@ -946,32 +1222,48 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                       K{track.index + 1} · {track.customSampleName ? track.customSampleName.replace(/\.[^.]+$/, '') : track.name}
                     </span>
                     <span className="font-mono tabular-nums text-[10px] text-zinc-500 ml-1 shrink-0">
-                      {activeAttr.formatValue(track.params[activeAttr.key])}
+                      {track.stepLength}st
                     </span>
                   </button>
 
-                  {track.steps.map((isOn, stepIdx) => {
-                    const isCurrent = visiblePlayhead === stepIdx;
-                    const velPct = Math.max(25, Math.round(((track.velocities[stepIdx] ?? 96) / 127) * 100));
-                    const quarterDivider = stepIdx > 0 && stepIdx % 4 === 0 ? 'ml-1' : '';
+                  {Array.from({ length: colCount }, (_, i) => {
+                    const globalIdx = startIdx + i;
+                    const inBounds = globalIdx < track.stepLength;
+                    const isOn = inBounds && track.steps[globalIdx];
+                    const isCurrent = inBounds && trackLocalStep === globalIdx;
+                    const velPct = Math.max(25, Math.round(((track.velocities[globalIdx] ?? 96) / 127) * 100));
+                    const barSep =
+                      matrixView === 'all'
+                        ? i > 0 && i % 16 === 0
+                          ? 'ml-1.5'
+                          : i > 0 && i % 4 === 0
+                            ? 'ml-0.5'
+                            : ''
+                        : i > 0 && i % 4 === 0
+                          ? 'ml-1'
+                          : '';
+
                     return (
                       <button
-                        key={stepIdx}
+                        key={globalIdx}
                         type="button"
-                        onClick={() => onToggleStep(track.index, stepIdx)}
-                        aria-label={`${track.name} step ${stepIdx + 1}`}
-                        className={`h-7 rounded relative overflow-hidden ${quarterDivider} ${
-                          isOn && isCurrent
-                            ? 'bg-amber-200'
-                            : isOn
-                              ? track.muted
-                                ? 'bg-zinc-700'
-                                : 'bg-zinc-900 border border-amber-500/60 hover:border-amber-300'
-                              : isCurrent
-                                ? 'bg-zinc-600'
-                                : stepIdx % 4 === 0
-                                  ? 'bg-zinc-800 hover:bg-zinc-700'
-                                  : 'bg-zinc-950 hover:bg-zinc-800 border border-zinc-800/80'
+                        disabled={!inBounds}
+                        onClick={() => onToggleStep(track.index, globalIdx)}
+                        aria-label={`${track.name} step ${globalIdx + 1}`}
+                        className={`h-7 rounded relative overflow-hidden ${barSep} ${
+                          !inBounds
+                            ? 'bg-zinc-950/40 border border-zinc-900 cursor-not-allowed'
+                            : isOn && isCurrent
+                              ? 'bg-amber-200'
+                              : isOn
+                                ? track.muted
+                                  ? 'bg-zinc-700'
+                                  : 'bg-zinc-900 border border-amber-500/60 hover:border-amber-300'
+                                : isCurrent
+                                  ? 'bg-zinc-600'
+                                  : globalIdx % 4 === 0
+                                    ? 'bg-zinc-800 hover:bg-zinc-700'
+                                    : 'bg-zinc-950 hover:bg-zinc-800 border border-zinc-800/80'
                         }`}
                       >
                         {isOn && !isCurrent && (
@@ -992,15 +1284,14 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
         </div>
       </div>
 
-      {/* Exact autocrap Hardware MIDI Map Footer Reference */}
+      {/* Hardware MIDI Map Footer Reference */}
       <div className="px-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono text-zinc-500">
         <span>Out Ch {chaseSettings.midiOutChannel} ({outStatusHex})</span>
-        <span>K1–K8: CC 64–71 (In/LED)</span>
-        <span>Touch: CC 95–102</span>
-        <span>Steps B1–B16: CC 112–127 (In/LED)</span>
+        <span>K1–K8: CC 64–71</span>
+        <span>Steps B1–B16: CC 112–127</span>
         <span>Speed Dial: CC 74 / LED 80</span>
-        <span>Push: CC 81</span>
-        <span>XFader: seq [72, 73]</span>
+        <span>Tap CC 81: Play/Stop · Hold CC 81: SHIFT</span>
+        <span>SHIFT+B1–B4: Pages · B8: Follow · B14–B16: 16/32/64</span>
       </div>
     </div>
   );

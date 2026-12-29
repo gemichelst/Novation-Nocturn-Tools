@@ -5,9 +5,12 @@ import {
   DEFAULT_LED_CHASE_SETTINGS,
   DEFAULT_STEP_VELOCITY,
   KNOB_ATTRIBUTES,
+  MAX_STEPS,
   NOCTURN_MIDI,
   PATTERN_PRESETS,
   createInitialTracks,
+  expandTo64Steps,
+  expandTo64Velocities,
 } from './data/sequencerPresets';
 import { drumEngine } from './audio/drumEngine';
 import type {
@@ -23,6 +26,7 @@ import type {
   LedChaseSettings,
   SampleTrack,
   SavedPattern,
+  StepLength,
 } from './types/sequencer';
 import {
   buildMidiBytes,
@@ -39,7 +43,7 @@ import { LaunchDaemonTab } from './components/LaunchDaemonTab';
 
 type TabKey = 'sequencer' | 'controller' | 'config' | 'daemon';
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const SAVED_PATTERNS_KEY = 'nocturn_saved_patterns_v1';
 const CHASE_SETTINGS_KEY = 'nocturn_led_chase_v2';
 const MAX_LOGS = 48;
@@ -104,6 +108,9 @@ function loadChaseSettings(): LedChaseSettings {
   }
 }
 
+const dialValToLength = (val: number): StepLength => (val < 42 ? 16 : val < 85 ? 32 : 64);
+const lengthToDialVal = (len: StepLength): number => (len === 16 ? 0 : len === 32 ? 64 : 127);
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabKey>('sequencer');
   const [presetKey, setPresetKey] = useState<PresetKey>('nocturn-midi');
@@ -113,12 +120,15 @@ export const App: React.FC = () => {
   );
   const [configError, setConfigError] = useState<string | null>(null);
 
-  // Step Sequencer state (8 samples K1-K8, 16 steps B1-B16, 8 Speed Dial attributes)
+  // Step Sequencer state (8 samples K1-K8, up to 64 steps per lane, 4 pages of 16, Speed Dial SHIFT)
   const [tracks, setTracks] = useState<SampleTrack[]>(() => createInitialTracks());
   const [selectedSample, setSelectedSample] = useState<number>(0);
   const [selectedAttrIndex, setSelectedAttrIndex] = useState<number>(0);
+  const [activePage, setActivePage] = useState<number>(0); // 0..3
+  const [followPlayhead, setFollowPlayhead] = useState<boolean>(true);
+  const [shiftActive, setShiftActive] = useState<boolean>(false);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [currentStep, setCurrentStep] = useState<number>(-1);
+  const [currentStep, setCurrentStep] = useState<number>(-1); // global 0..63
   const [sweepStep, setSweepStep] = useState<number>(-1);
   const [bpm, setBpm] = useState<number>(PATTERN_PRESETS[0].bpm);
   const [swing, setSwing] = useState<number>(PATTERN_PRESETS[0].swing);
@@ -143,7 +153,7 @@ export const App: React.FC = () => {
   const [xfaderValue, setXfaderValue] = useState(48);
   const [xfaderTouched, setXfaderTouched] = useState(false);
 
-  // Throttled Signal Monitor logs (prevents UI log updates from starving Web Audio)
+  // Throttled Signal Monitor logs
   const [logs, setLogs] = useState<SignalLogEntry[]>([]);
   const pendingLogsRef = useRef<SignalLogEntry[]>([]);
   const logFlushTimerRef = useRef<number | null>(null);
@@ -163,6 +173,11 @@ export const App: React.FC = () => {
   const tracksRef = useRef(tracks);
   const selectedSampleRef = useRef(selectedSample);
   const selectedAttrIndexRef = useRef(selectedAttrIndex);
+  const activePageRef = useRef(activePage);
+  const followPlayheadRef = useRef(followPlayhead);
+  const shiftActiveRef = useRef(shiftActive);
+  const shiftPressTimeRef = useRef<number>(0);
+  const shiftActionUsedRef = useRef<boolean>(false);
   const bpmRef = useRef(bpm);
   const swingRef = useRef(swing);
   const isPlayingRef = useRef(isPlaying);
@@ -188,6 +203,15 @@ export const App: React.FC = () => {
   useEffect(() => {
     selectedAttrIndexRef.current = selectedAttrIndex;
   }, [selectedAttrIndex]);
+  useEffect(() => {
+    activePageRef.current = activePage;
+  }, [activePage]);
+  useEffect(() => {
+    followPlayheadRef.current = followPlayhead;
+  }, [followPlayhead]);
+  useEffect(() => {
+    shiftActiveRef.current = shiftActive;
+  }, [shiftActive]);
   useEffect(() => {
     bpmRef.current = bpm;
     drumEngine.setBpm(bpm);
@@ -250,7 +274,7 @@ export const App: React.FC = () => {
     [controls]
   );
 
-  // Batch log flushes (at most once per 90ms) so fast knob drags never stall Web Audio
+  // Batch log flushes (max ~10Hz) so knob drags never stall Web Audio
   const enqueueLog = useCallback((entry: SignalLogEntry) => {
     pendingLogsRef.current.unshift(entry);
     if (pendingLogsRef.current.length > MAX_LOGS) {
@@ -271,7 +295,6 @@ export const App: React.FC = () => {
     setLogs([]);
   }, []);
 
-  // Direct MIDI CC write using the exact configured/auto-detected output channel (1..16)
   const sendMidiCc = useCallback((ccNum: number, value: number, channelOverride?: number) => {
     const outId = selectedOutputIdRef.current;
     if (!outId) return;
@@ -347,7 +370,6 @@ export const App: React.FC = () => {
     [config.in_endpoint, config.out_endpoint, enqueueLog, oscOutAddr, sendMidiCc]
   );
 
-  // Send MIDI OUT immediately to Nocturn AND log it visibly in Signal Monitor
   const sendAndLogMidiOut = useCallback(
     (ccNum: number, value: number, label: string, ctrl?: ExpandedControl) => {
       const clamped = Math.max(0, Math.min(127, Math.round(value)));
@@ -359,39 +381,64 @@ export const App: React.FC = () => {
   );
 
   /**
-   * Reliable hardware Nocturn LED sync:
-   * 1) Clear ALL 16 button LEDs (CC 112..127 = 0) so no stale step stays lit.
-   * 2) Light ONLY the active steps of the chosen sample lane (ledOnValue = 127 or 1).
-   * 3) Update all 8 encoder LED rings (CC 64..71) and Speed Dial ring (CC 80).
-   * Uses configurable USB packet pacing (default 2ms) so autocrap EP 0x02 doesn't drop bursts.
+   * Reliable hardware Nocturn LED sync (supports both normal page steps & SHIFT overlay!):
+   * - Normal mode: Clear ALL 16 button LEDs (0) -> light ONLY active steps on the visible 16-step page.
+   * - SHIFT mode: Clear ALL 16 -> light active Page LED (B1-B4), Follow LED (B8), and Length LED (B14/B15/B16),
+   *   and set Speed Dial LED collar (CC 80) to show 16/32/64!
    */
   const syncHardwareLeds = useCallback(
-    (sampleIdx: number, attrIdx: number, allTracks: SampleTrack[], logSummary = false) => {
+    (
+      sampleIdx: number,
+      attrIdx: number,
+      allTracks: SampleTrack[],
+      logSummary = false,
+      pageOverride?: number,
+      shiftOverride?: boolean
+    ) => {
       const track = allTracks[sampleIdx];
       if (!track) return;
       const attr = KNOB_ATTRIBUTES[attrIdx];
+      const page = pageOverride ?? Math.min(activePageRef.current, track.stepLength / 16 - 1);
+      const isShift = shiftOverride ?? shiftActiveRef.current;
       const { paceMs, ledOnValue, midiOutChannel } = chaseSettingsRef.current;
+      const pageOffset = page * 16;
 
       clearLedQueue();
 
       const messages: Array<[number, number]> = [];
-      // Step 1: Turn OFF all 16 button LEDs first
+      // Always clear all 16 button LEDs first
       for (let s = 0; s < 16; s++) {
         messages.push([NOCTURN_MIDI.buttonOutBase + s, 0]);
       }
-      // Step 2: Turn ON only active steps for this sample lane
-      for (let s = 0; s < 16; s++) {
-        if (track.steps[s]) {
-          messages.push([NOCTURN_MIDI.buttonOutBase + s, ledOnValue]);
+
+      if (isShift) {
+        // Light active page (B1..B4)
+        messages.push([NOCTURN_MIDI.buttonOutBase + page, ledOnValue]);
+        // Light Follow indicator (B8)
+        if (followPlayheadRef.current) {
+          messages.push([NOCTURN_MIDI.buttonOutBase + 7, ledOnValue]);
         }
+        // Light active Length indicator (B14=16, B15=32, B16=64)
+        const lenBtn = track.stepLength === 16 ? 13 : track.stepLength === 32 ? 14 : 15;
+        messages.push([NOCTURN_MIDI.buttonOutBase + lenBtn, ledOnValue]);
+        // Speed Dial LED ring shows 16 / 32 / 64
+        messages.push([NOCTURN_MIDI.speedDialOut, lengthToDialVal(track.stepLength)]);
+      } else {
+        // Light ONLY active steps in the visible 16-step page
+        for (let s = 0; s < 16; s++) {
+          if (track.steps[pageOffset + s]) {
+            messages.push([NOCTURN_MIDI.buttonOutBase + s, ledOnValue]);
+          }
+        }
+        // Update Speed Dial LED ring to active attribute
+        const dialLed = Math.round((attrIdx / (KNOB_ATTRIBUTES.length - 1)) * 127);
+        messages.push([NOCTURN_MIDI.speedDialOut, dialLed]);
       }
-      // Step 3: Update all 8 knob LED rings for current Speed Dial attribute
+
+      // Always keep K1-K8 rings synced to current attribute
       for (let k = 0; k < 8; k++) {
         messages.push([NOCTURN_MIDI.knobOutBase + k, allTracks[k].params[attr.key]]);
       }
-      // Step 4: Update Speed Dial LED collar
-      const dialLed = Math.round((attrIdx / (KNOB_ATTRIBUTES.length - 1)) * 127);
-      messages.push([NOCTURN_MIDI.speedDialOut, dialLed]);
 
       if (paceMs <= 0) {
         for (const [cc, val] of messages) {
@@ -407,25 +454,19 @@ export const App: React.FC = () => {
       }
 
       if (logSummary) {
-        const activeCount = track.steps.filter(Boolean).length;
         const portName =
           midiOutputsRef.current.find((o) => o.id === selectedOutputIdRef.current)?.name ??
           'no MIDI port';
-        pushLog(
-          'OUT',
-          undefined,
-          `Clear+Sync K${sampleIdx + 1} (${activeCount} on → ${portName})`,
-          activeCount,
-          undefined,
-          NOCTURN_MIDI.buttonOutBase,
-          midiOutChannel
-        );
+        const label = isShift
+          ? `SHIFT LEDs K${sampleIdx + 1} (P${page + 1} · ${track.stepLength}st → ${portName})`
+          : `Clear+Sync K${sampleIdx + 1} P${page + 1} [${pageOffset + 1}–${pageOffset + 16}] → ${portName}`;
+        pushLog('OUT', undefined, label, track.stepLength, undefined, NOCTURN_MIDI.buttonOutBase, midiOutChannel);
       }
     },
     [clearLedQueue, pushLog, sendMidiCc]
   );
 
-  // Sample-accurate Web Audio lookahead scheduler (eliminates stuttering during knob drags & MIDI bursts)
+  // Sample-accurate Web Audio lookahead scheduler supporting polymetric 16 / 32 / 64 step lanes
   useEffect(() => {
     if (!isPlaying) {
       for (const id of visualTimersRef.current) window.clearTimeout(id);
@@ -433,13 +474,18 @@ export const App: React.FC = () => {
       for (const id of gateRestoreTimersRef.current) window.clearTimeout(id);
       gateRestoreTimersRef.current = [];
       setCurrentStep(-1);
-      // Restore active sample's static step LEDs on stop
-      if (selectedOutputIdRef.current) {
+
+      if (selectedOutputIdRef.current && !shiftActiveRef.current) {
         const t = tracksRef.current[selectedSampleRef.current];
         const { ledOnValue, midiOutChannel } = chaseSettingsRef.current;
+        const pageOffset = activePageRef.current * 16;
         if (t) {
           for (let s = 0; s < 16; s++) {
-            sendMidiCc(NOCTURN_MIDI.buttonOutBase + s, t.steps[s] ? ledOnValue : 0, midiOutChannel);
+            sendMidiCc(
+              NOCTURN_MIDI.buttonOutBase + s,
+              t.steps[pageOffset + s] ? ledOnValue : 0,
+              midiOutChannel
+            );
           }
         }
       }
@@ -450,33 +496,57 @@ export const App: React.FC = () => {
     drumEngine.setBpm(bpmRef.current);
 
     let nextNoteTime = ctx.currentTime + 0.04;
-    let step = 0;
+    let globalStep = 0; // wraps modulo 64 (LCM of 16, 32, 64)
     const scheduleAheadSec = 0.11;
     const lookaheadMs = 25;
 
     const scheduleStep = (stepIdx: number, noteTimeSec: number, stepDurSec: number) => {
       const allTracks = tracksRef.current;
-      // 1. Schedule Web Audio hits directly on the audio hardware clock
+      // 1. Trigger each track modulo its own stepLength (16, 32, or 64)
       for (const track of allTracks) {
-        if (!track.muted && track.steps[stepIdx]) {
+        const localIdx = stepIdx % track.stepLength;
+        if (!track.muted && track.steps[localIdx]) {
           drumEngine.triggerAt(
             track,
             noteTimeSec,
-            track.velocities[stepIdx] ?? DEFAULT_STEP_VELOCITY
+            track.velocities[localIdx] ?? DEFAULT_STEP_VELOCITY
           );
         }
       }
 
-      // 2. Schedule synchronized UI playhead + Nocturn hardware running light
+      // 2. Synchronized UI playhead + page auto-follow + Nocturn hardware running light
       const delayMs = Math.max(0, (noteTimeSec - ctx.currentTime) * 1000);
       const visualId = window.setTimeout(() => {
         if (!isPlayingRef.current) return;
         setCurrentStep(stepIdx);
 
-        const chase = chaseSettingsRef.current;
         const activeTrack = tracksRef.current[selectedSampleRef.current];
-        if (chase.mode !== 'off' && selectedOutputIdRef.current && activeTrack) {
-          const isCurrentOn = activeTrack.steps[stepIdx];
+        if (!activeTrack || shiftActiveRef.current) return;
+
+        const trackStep = stepIdx % activeTrack.stepLength;
+        const playingPage = Math.floor(trackStep / 16);
+
+        // Auto-follow playhead across pages 1 -> 2 -> 3 -> 4 and reload Nocturn LEDs
+        if (followPlayheadRef.current && playingPage !== activePageRef.current) {
+          activePageRef.current = playingPage;
+          setActivePage(playingPage);
+          syncHardwareLeds(
+            selectedSampleRef.current,
+            selectedAttrIndexRef.current,
+            tracksRef.current,
+            false,
+            playingPage,
+            false
+          );
+        }
+
+        const viewOffset = activePageRef.current * 16;
+        const isVisibleOnPage = trackStep >= viewOffset && trackStep < viewOffset + 16;
+        const chase = chaseSettingsRef.current;
+
+        if (isVisibleOnPage && chase.mode !== 'off' && selectedOutputIdRef.current) {
+          const localBtn = trackStep - viewOffset;
+          const isCurrentOn = activeTrack.steps[trackStep];
           const shouldBlink =
             chase.mode === 'invert' ||
             chase.mode === 'pulseOn' ||
@@ -489,16 +559,17 @@ export const App: React.FC = () => {
                 : isCurrentOn
                   ? 0
                   : chase.ledOnValue;
-            sendMidiCc(NOCTURN_MIDI.buttonOutBase + stepIdx, blinkVal, chase.midiOutChannel);
+            sendMidiCc(NOCTURN_MIDI.buttonOutBase + localBtn, blinkVal, chase.midiOutChannel);
 
             const gateMs = Math.max(20, stepDurSec * 1000 * (chase.gatePercent / 100));
             const restoreId = window.setTimeout(() => {
               const latestTrack = tracksRef.current[selectedSampleRef.current];
-              if (!latestTrack) return;
+              if (!latestTrack || shiftActiveRef.current) return;
               const latestChase = chaseSettingsRef.current;
+              const latestOffset = activePageRef.current * 16;
               sendMidiCc(
-                NOCTURN_MIDI.buttonOutBase + stepIdx,
-                latestTrack.steps[stepIdx] ? latestChase.ledOnValue : 0,
+                NOCTURN_MIDI.buttonOutBase + localBtn,
+                latestTrack.steps[latestOffset + localBtn] ? latestChase.ledOnValue : 0,
                 latestChase.midiOutChannel
               );
             }, gateMs);
@@ -520,16 +591,16 @@ export const App: React.FC = () => {
       while (nextNoteTime < ctx.currentTime + scheduleAheadSec) {
         const sixteenthSec = 60 / Math.max(40, bpmRef.current) / 4;
         const swingRatio = swingRef.current / 100;
-        const isEven = step % 2 === 0;
+        const isEven = globalStep % 2 === 0;
         const stepDurSec = Math.max(
           0.04,
           isEven
             ? sixteenthSec * (1 + swingRatio * 0.5)
             : sixteenthSec * (1 - swingRatio * 0.5)
         );
-        scheduleStep(step, nextNoteTime, stepDurSec);
+        scheduleStep(globalStep, nextNoteTime, stepDurSec);
         nextNoteTime += stepDurSec;
-        step = (step + 1) % 16;
+        globalStep = (globalStep + 1) % MAX_STEPS;
       }
     }, lookaheadMs);
 
@@ -540,9 +611,9 @@ export const App: React.FC = () => {
       for (const id of gateRestoreTimersRef.current) window.clearTimeout(id);
       gateRestoreTimersRef.current = [];
     };
-  }, [isPlaying, sendMidiCc]);
+  }, [isPlaying, sendMidiCc, syncHardwareLeds]);
 
-  // Spacebar transport shortcut (ignored inside form inputs)
+  // Spacebar transport shortcut
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code !== 'Space') return;
@@ -556,6 +627,144 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const handleSelectPage = useCallback(
+    (page: number) => {
+      const track = tracksRef.current[selectedSampleRef.current];
+      const maxPage = track ? track.stepLength / 16 - 1 : 0;
+      const clamped = Math.max(0, Math.min(maxPage, page));
+      activePageRef.current = clamped;
+      setActivePage(clamped);
+      syncHardwareLeds(selectedSampleRef.current, selectedAttrIndexRef.current, tracksRef.current, true, clamped);
+    },
+    [syncHardwareLeds]
+  );
+
+  // Set length (16 | 32 | 64) for one sample lane; smartly tiles lower bar if upper section is empty
+  const handleSetTrackLength = useCallback(
+    (trackIndex: number, nextLength: StepLength) => {
+      const updatedTracks = tracksRef.current.map((track) => {
+        if (track.index !== trackIndex) return track;
+        const nextSteps = [...track.steps];
+        const nextVels = [...track.velocities];
+
+        if (nextLength > track.stepLength) {
+          const upperHasNotes = nextSteps.slice(track.stepLength, nextLength).some(Boolean);
+          if (!upperHasNotes) {
+            for (let i = track.stepLength; i < nextLength; i++) {
+              nextSteps[i] = nextSteps[i % track.stepLength];
+              nextVels[i] = nextVels[i % track.stepLength];
+            }
+          }
+        }
+
+        return { ...track, stepLength: nextLength, steps: nextSteps, velocities: nextVels };
+      });
+      tracksRef.current = updatedTracks;
+      setTracks(updatedTracks);
+
+      const maxPage = nextLength / 16 - 1;
+      const nextPage = Math.min(activePageRef.current, maxPage);
+      activePageRef.current = nextPage;
+      setActivePage(nextPage);
+
+      sendAndLogMidiOut(
+        NOCTURN_MIDI.speedDialOut,
+        lengthToDialVal(nextLength),
+        `K${trackIndex + 1} len ${nextLength}`,
+        findControl('speedDial')
+      );
+      syncHardwareLeds(
+        selectedSampleRef.current,
+        selectedAttrIndexRef.current,
+        updatedTracks,
+        true,
+        nextPage
+      );
+    },
+    [findControl, sendAndLogMidiOut, syncHardwareLeds]
+  );
+
+  const handleSetAllTracksLength = useCallback(
+    (nextLength: StepLength) => {
+      const updatedTracks = tracksRef.current.map((track) => {
+        const nextSteps = [...track.steps];
+        const nextVels = [...track.velocities];
+        if (nextLength > track.stepLength) {
+          const upperHasNotes = nextSteps.slice(track.stepLength, nextLength).some(Boolean);
+          if (!upperHasNotes) {
+            for (let i = track.stepLength; i < nextLength; i++) {
+              nextSteps[i] = nextSteps[i % track.stepLength];
+              nextVels[i] = nextVels[i % track.stepLength];
+            }
+          }
+        }
+        return { ...track, stepLength: nextLength, steps: nextSteps, velocities: nextVels };
+      });
+      tracksRef.current = updatedTracks;
+      setTracks(updatedTracks);
+
+      const maxPage = nextLength / 16 - 1;
+      const nextPage = Math.min(activePageRef.current, maxPage);
+      activePageRef.current = nextPage;
+      setActivePage(nextPage);
+      syncHardwareLeds(selectedSampleRef.current, selectedAttrIndexRef.current, updatedTracks, true, nextPage);
+      setMidiNotice(`Set all 8 sample lanes to ${nextLength} steps.`);
+    },
+    [syncHardwareLeds]
+  );
+
+  const handleCopyPageToNext = useCallback(
+    (trackIndex: number, fromPage: number) => {
+      const track = tracksRef.current[trackIndex];
+      if (!track) return;
+      const pageCount = track.stepLength / 16;
+      if (pageCount <= 1) return;
+      const toPage = (fromPage + 1) % pageCount;
+      const srcStart = fromPage * 16;
+      const dstStart = toPage * 16;
+
+      const updatedTracks = tracksRef.current.map((t) => {
+        if (t.index !== trackIndex) return t;
+        const nextSteps = [...t.steps];
+        const nextVels = [...t.velocities];
+        for (let i = 0; i < 16; i++) {
+          nextSteps[dstStart + i] = nextSteps[srcStart + i];
+          nextVels[dstStart + i] = nextVels[srcStart + i];
+        }
+        return { ...t, steps: nextSteps, velocities: nextVels };
+      });
+      tracksRef.current = updatedTracks;
+      setTracks(updatedTracks);
+      activePageRef.current = toPage;
+      setActivePage(toPage);
+      syncHardwareLeds(trackIndex, selectedAttrIndexRef.current, updatedTracks, true, toPage);
+    },
+    [syncHardwareLeds]
+  );
+
+  const handleToggleFollowPlayhead = useCallback(() => {
+    const next = !followPlayheadRef.current;
+    followPlayheadRef.current = next;
+    setFollowPlayhead(next);
+    if (shiftActiveRef.current) {
+      syncHardwareLeds(selectedSampleRef.current, selectedAttrIndexRef.current, tracksRef.current, false);
+    }
+  }, [syncHardwareLeds]);
+
+  const handleToggleShift = useCallback(() => {
+    const next = !shiftActiveRef.current;
+    shiftActiveRef.current = next;
+    setShiftActive(next);
+    syncHardwareLeds(
+      selectedSampleRef.current,
+      selectedAttrIndexRef.current,
+      tracksRef.current,
+      true,
+      activePageRef.current,
+      next
+    );
+  }, [syncHardwareLeds]);
+
   const handleSelectSample = useCallback(
     (index: number, triggerSound = false) => {
       if (selectedSampleRef.current !== index) {
@@ -564,7 +773,12 @@ export const App: React.FC = () => {
       }
       const track = tracksRef.current[index];
       if (track) {
-        syncHardwareLeds(index, selectedAttrIndexRef.current, tracksRef.current, true);
+        const clampedPage = Math.min(activePageRef.current, track.stepLength / 16 - 1);
+        if (clampedPage !== activePageRef.current) {
+          activePageRef.current = clampedPage;
+          setActivePage(clampedPage);
+        }
+        syncHardwareLeds(index, selectedAttrIndexRef.current, tracksRef.current, true, clampedPage);
         if (triggerSound) {
           drumEngine.trigger(track, 0, 108);
         }
@@ -579,24 +793,32 @@ export const App: React.FC = () => {
   }, []);
 
   const handleToggleStep = useCallback(
-    (trackIndex: number, stepIndex: number) => {
-      const ctrl = findControl(`button${stepIndex}`);
+    (trackIndex: number, globalStepIndex: number) => {
       const nextTracks = tracksRef.current.map((track) => {
         if (track.index !== trackIndex) return track;
-        const nextSteps = track.steps.map((val, i) => (i === stepIndex ? !val : val));
+        if (globalStepIndex >= track.stepLength) return track;
+        const nextSteps = track.steps.map((val, i) => (i === globalStepIndex ? !val : val));
         return { ...track, steps: nextSteps };
       });
       tracksRef.current = nextTracks;
       setTracks(nextTracks);
 
-      const isOn = nextTracks[trackIndex]?.steps[stepIndex] ?? false;
+      const isOn = nextTracks[trackIndex]?.steps[globalStepIndex] ?? false;
       const ledVal = isOn ? chaseSettingsRef.current.ledOnValue : 0;
-      pushLog('IN', ctrl, `button${stepIndex}`, ledVal);
-      if (trackIndex === selectedSampleRef.current) {
+      const localBtn = globalStepIndex % 16;
+      const pageOfStep = Math.floor(globalStepIndex / 16);
+      const ctrl = findControl(`button${localBtn}`);
+      pushLog('IN', ctrl, `step${globalStepIndex + 1}`, ledVal, undefined, NOCTURN_MIDI.buttonInBase + localBtn);
+
+      if (
+        trackIndex === selectedSampleRef.current &&
+        pageOfStep === activePageRef.current &&
+        !shiftActiveRef.current
+      ) {
         sendAndLogMidiOut(
-          NOCTURN_MIDI.buttonOutBase + stepIndex,
+          NOCTURN_MIDI.buttonOutBase + localBtn,
           ledVal,
-          `button${stepIndex} LED`,
+          `step${globalStepIndex + 1} LED`,
           ctrl
         );
       }
@@ -605,13 +827,13 @@ export const App: React.FC = () => {
   );
 
   const handleVelocityChange = useCallback(
-    (trackIndex: number, stepIndex: number, velocity: number) => {
+    (trackIndex: number, globalStepIndex: number, velocity: number) => {
       const clamped = Math.max(12, Math.min(127, Math.round(velocity)));
       setTracks((prev) =>
         prev.map((track) => {
           if (track.index !== trackIndex) return track;
-          if (track.velocities[stepIndex] === clamped) return track;
-          const nextVelocities = track.velocities.map((v, i) => (i === stepIndex ? clamped : v));
+          if (track.velocities[globalStepIndex] === clamped) return track;
+          const nextVelocities = track.velocities.map((v, i) => (i === globalStepIndex ? clamped : v));
           return { ...track, velocities: nextVelocities };
         })
       );
@@ -619,7 +841,6 @@ export const App: React.FC = () => {
     []
   );
 
-  // Turning a knob K1..K8 auto-selects its sample lane, clears + reloads Nocturn step LEDs, and sends LED ring feedback
   const handleKnobParamChange = useCallback(
     (trackIndex: number, attr: KnobAttribute, value: number, delta: number) => {
       const clamped = Math.max(0, Math.min(127, value));
@@ -650,7 +871,15 @@ export const App: React.FC = () => {
       ) {
         selectedSampleRef.current = trackIndex;
         setSelectedSample(trackIndex);
-        syncHardwareLeds(trackIndex, selectedAttrIndexRef.current, updatedTracks, true);
+        const clampedPage = Math.min(
+          activePageRef.current,
+          updatedTracks[trackIndex].stepLength / 16 - 1
+        );
+        if (clampedPage !== activePageRef.current) {
+          activePageRef.current = clampedPage;
+          setActivePage(clampedPage);
+        }
+        syncHardwareLeds(trackIndex, selectedAttrIndexRef.current, updatedTracks, true, clampedPage);
       }
     },
     [findControl, pushLog, sendMidiCc, syncHardwareLeds]
@@ -680,7 +909,6 @@ export const App: React.FC = () => {
     }
     clearLedQueue();
 
-    // Clear all 16 Nocturn LEDs first
     for (let s = 0; s < 16; s++) {
       sendMidiCc(NOCTURN_MIDI.buttonOutBase + s, 0);
     }
@@ -723,6 +951,7 @@ export const App: React.FC = () => {
         tracks: tracksRef.current.map((t) => ({
           index: t.index,
           muted: t.muted,
+          stepLength: t.stepLength,
           steps: [...t.steps],
           velocities: [...t.velocities],
           params: { ...t.params },
@@ -743,17 +972,26 @@ export const App: React.FC = () => {
       const nextTracks = tracksRef.current.map((track) => {
         const saved = found.tracks.find((st) => st.index === track.index);
         if (!saved) return track;
+        const len: StepLength =
+          saved.stepLength === 32 || saved.stepLength === 64 ? saved.stepLength : 16;
+        const steps64 = expandTo64Steps(saved.steps, true);
+        const vels64 = expandTo64Velocities(saved.velocities ?? [], steps64);
         return {
           ...track,
           muted: saved.muted,
-          steps: [...saved.steps],
-          velocities: [...saved.velocities],
+          stepLength: len,
+          steps: steps64,
+          velocities: vels64,
           params: { ...saved.params },
         };
       });
       tracksRef.current = nextTracks;
       setTracks(nextTracks);
-      syncHardwareLeds(selectedSampleRef.current, selectedAttrIndexRef.current, nextTracks, true);
+      const maxPage = nextTracks[selectedSampleRef.current].stepLength / 16 - 1;
+      const nextPage = Math.min(activePageRef.current, maxPage);
+      activePageRef.current = nextPage;
+      setActivePage(nextPage);
+      syncHardwareLeds(selectedSampleRef.current, selectedAttrIndexRef.current, nextTracks, true, nextPage);
       setMidiNotice(`Loaded pattern "${found.name}".`);
     },
     [savedPatterns, syncHardwareLeds]
@@ -795,7 +1033,6 @@ export const App: React.FC = () => {
       const outputs = Array.from(access.outputs.values());
       setMidiOutputs(outputs);
 
-      // Prefer the port named "autocrap" or "nocturn" automatically
       const preferredOut =
         outputs.find((o) => /autocrap|nocturn/i.test(o.name ?? '')) ?? outputs[0];
 
@@ -803,7 +1040,6 @@ export const App: React.FC = () => {
         selectedOutputIdRef.current = preferredOut.id;
         setSelectedOutputId(preferredOut.id);
         setMidiNotice(null);
-        // Push initial LEDs to hardware right after connecting
         syncHardwareLeds(selectedSampleRef.current, selectedAttrIndexRef.current, tracksRef.current, true);
       } else {
         setMidiNotice('No hardware or virtual MIDI output ports detected. Start autocrap first to expose the virtual "autocrap" port.');
@@ -817,7 +1053,6 @@ export const App: React.FC = () => {
           const msgType = status & 0xf0;
           if (msgType !== 0xb0) return;
 
-          // Auto-detect exact incoming hardware MIDI channel (0-indexed -> 1-indexed)
           const inCh = (status & 0x0f) + 1;
           setDetectedMidiInfo(`Ch ${inCh} (${formatHexByte(status)}) · CC ${num} = ${val}`);
           if (
@@ -829,7 +1064,6 @@ export const App: React.FC = () => {
             setChaseSettings(nextSettings);
           }
 
-          // Also match output port name if input comes from "autocrap" / "nocturn"
           const matchingOut = midiOutputsRef.current.find(
             (o) => o.name && input.name && o.name === input.name
           );
@@ -838,7 +1072,7 @@ export const App: React.FC = () => {
             setSelectedOutputId(matchingOut.id);
           }
 
-          // 1. K1-K8 Encoders (CC 64..71) -> adjust active attribute + auto-select lane + reload Nocturn LEDs
+          // 1. K1-K8 Encoders (CC 64..71)
           if (num >= NOCTURN_MIDI.knobInBase && num < NOCTURN_MIDI.knobInBase + 8) {
             const idx = num - NOCTURN_MIDI.knobInBase;
             const attr = KNOB_ATTRIBUTES[selectedAttrIndexRef.current].key;
@@ -860,55 +1094,98 @@ export const App: React.FC = () => {
             ) {
               selectedSampleRef.current = idx;
               setSelectedSample(idx);
-              syncHardwareLeds(idx, selectedAttrIndexRef.current, updatedTracks, true);
+              const clampedPage = Math.min(
+                activePageRef.current,
+                updatedTracks[idx].stepLength / 16 - 1
+              );
+              if (clampedPage !== activePageRef.current) {
+                activePageRef.current = clampedPage;
+                setActivePage(clampedPage);
+              }
+              syncHardwareLeds(idx, selectedAttrIndexRef.current, updatedTracks, true, clampedPage);
             }
             return;
           }
 
-          // 2. K1-K8 Touch sensors (CC 95..102 in nocturn-midi.json)
+          // 2. K1-K8 Touch sensors (CC 95..102)
           if (num >= NOCTURN_MIDI.knobTouchBase && num < NOCTURN_MIDI.knobTouchBase + 8) {
             const idx = num - NOCTURN_MIDI.knobTouchBase;
             const isTouched = val >= 64;
             if (isTouched && selectedSampleRef.current !== idx) {
               selectedSampleRef.current = idx;
               setSelectedSample(idx);
-              syncHardwareLeds(idx, selectedAttrIndexRef.current, tracksRef.current, true);
               const t = tracksRef.current[idx];
+              const clampedPage = t ? Math.min(activePageRef.current, t.stepLength / 16 - 1) : 0;
+              activePageRef.current = clampedPage;
+              setActivePage(clampedPage);
+              syncHardwareLeds(idx, selectedAttrIndexRef.current, tracksRef.current, true, clampedPage);
               if (t && !isPlayingRef.current) drumEngine.trigger(t, 0, 108);
             }
             pushLog('IN', findControl(`knob${idx}Touch`), `knob${idx}Touch`, val, undefined, num, inCh);
             return;
           }
 
-          // 3. 16 Step Buttons B1-B16 (CC 112..127) -> toggle step + echo LED OUT
+          // 3. 16 Buttons B1-B16 (CC 112..127) — SHIFT overlay or toggle step on current page
           if (num >= NOCTURN_MIDI.buttonInBase && num < NOCTURN_MIDI.buttonInBase + 16) {
-            const stepIdx = num - NOCTURN_MIDI.buttonInBase;
+            const localBtn = num - NOCTURN_MIDI.buttonInBase;
+
+            if (shiftActiveRef.current) {
+              shiftActionUsedRef.current = true;
+              if (localBtn < 4) {
+                handleSelectPage(localBtn);
+              } else if (localBtn === 7) {
+                handleToggleFollowPlayhead();
+              } else if (localBtn === 13) {
+                handleSetTrackLength(selectedSampleRef.current, 16);
+              } else if (localBtn === 14) {
+                handleSetTrackLength(selectedSampleRef.current, 32);
+              } else if (localBtn === 15) {
+                handleSetTrackLength(selectedSampleRef.current, 64);
+              }
+              pushLog('IN', findControl(`button${localBtn}`), `SHIFT+B${localBtn + 1}`, val, undefined, num, inCh);
+              return;
+            }
+
             const activeSample = selectedSampleRef.current;
-            const ctrl = findControl(`button${stepIdx}`);
+            const globalIdx = activePageRef.current * 16 + localBtn;
+            const ctrl = findControl(`button${localBtn}`);
             let nextLed = 0;
 
             const updatedTracks = tracksRef.current.map((track) => {
-              if (track.index !== activeSample) return track;
+              if (track.index !== activeSample || globalIdx >= track.stepLength) return track;
               const nextSteps = [...track.steps];
-              nextSteps[stepIdx] = !nextSteps[stepIdx];
-              nextLed = nextSteps[stepIdx] ? chaseSettingsRef.current.ledOnValue : 0;
+              nextSteps[globalIdx] = !nextSteps[globalIdx];
+              nextLed = nextSteps[globalIdx] ? chaseSettingsRef.current.ledOnValue : 0;
               return { ...track, steps: nextSteps };
             });
             tracksRef.current = updatedTracks;
             setTracks(updatedTracks);
 
-            pushLog('IN', ctrl, `button${stepIdx}`, val, undefined, num, inCh);
+            pushLog('IN', ctrl, `step${globalIdx + 1}`, val, undefined, num, inCh);
             sendAndLogMidiOut(
-              NOCTURN_MIDI.buttonOutBase + stepIdx,
+              NOCTURN_MIDI.buttonOutBase + localBtn,
               nextLed,
-              `button${stepIdx} LED`,
+              `step${globalIdx + 1} LED`,
               ctrl
             );
             return;
           }
 
-          // 4. Speed Dial Encoder (CC 74) -> Cycle 8 Knob Attributes + echo ring LED CC 80
+          // 4. Speed Dial Encoder (CC 74) — In SHIFT mode: 16 / 32 / 64 steps; normal: 8 attributes
           if (num === NOCTURN_MIDI.speedDialIn) {
+            setSpeedDialValue(val);
+            const ctrl = findControl('speedDial');
+
+            if (shiftActiveRef.current) {
+              shiftActionUsedRef.current = true;
+              const nextLen = dialValToLength(val);
+              if (nextLen !== tracksRef.current[selectedSampleRef.current]?.stepLength) {
+                handleSetTrackLength(selectedSampleRef.current, nextLen);
+              }
+              pushLog('IN', ctrl, `SHIFT speedDial (${nextLen}st)`, val, undefined, num, inCh);
+              return;
+            }
+
             const attrIdx = Math.min(
               KNOB_ATTRIBUTES.length - 1,
               Math.floor((val / 128) * KNOB_ATTRIBUTES.length)
@@ -916,8 +1193,6 @@ export const App: React.FC = () => {
             const changed = attrIdx !== selectedAttrIndexRef.current;
             selectedAttrIndexRef.current = attrIdx;
             setSelectedAttrIndex(attrIdx);
-            setSpeedDialValue(val);
-            const ctrl = findControl('speedDial');
             pushLog('IN', ctrl, 'speedDial', val, undefined, num, inCh);
             const dialLed = Math.round((attrIdx / (KNOB_ATTRIBUTES.length - 1)) * 127);
             sendAndLogMidiOut(NOCTURN_MIDI.speedDialOut, dialLed, 'speedDial LED', ctrl);
@@ -927,13 +1202,40 @@ export const App: React.FC = () => {
             return;
           }
 
-          // 5. Speed Dial Push Button (CC 81) -> Play / Stop
+          // 5. Speed Dial Push Button (CC 81) — Quick Tap: Play/Stop · Hold: SHIFT
           if (num === NOCTURN_MIDI.speedDialButtonIn) {
             const pressed = val >= 64;
             setSpeedDialButton(pressed);
             if (pressed) {
-              drumEngine.unlock();
-              setIsPlaying((prev) => !prev);
+              shiftPressTimeRef.current = Date.now();
+              shiftActionUsedRef.current = false;
+              shiftActiveRef.current = true;
+              setShiftActive(true);
+              syncHardwareLeds(
+                selectedSampleRef.current,
+                selectedAttrIndexRef.current,
+                tracksRef.current,
+                true,
+                activePageRef.current,
+                true
+              );
+            } else {
+              const heldMs = Date.now() - shiftPressTimeRef.current;
+              const usedShift = shiftActionUsedRef.current;
+              shiftActiveRef.current = false;
+              setShiftActive(false);
+              syncHardwareLeds(
+                selectedSampleRef.current,
+                selectedAttrIndexRef.current,
+                tracksRef.current,
+                false,
+                activePageRef.current,
+                false
+              );
+              if (heldMs < 260 && !usedShift) {
+                drumEngine.unlock();
+                setIsPlaying((prev) => !prev);
+              }
             }
             pushLog('IN', findControl('speedDialButton'), 'speedDialButton', val, undefined, num, inCh);
             return;
@@ -991,11 +1293,16 @@ export const App: React.FC = () => {
       setBpm(preset.bpm);
       setSwing(preset.swing);
       const nextTracks = tracksRef.current.map((track, idx) => {
-        const steps = [...(preset.patterns[idx] ?? Array(16).fill(false))];
-        const velocities = steps.map((on, sIdx) =>
+        const base = preset.patterns[idx] ?? Array(16).fill(false);
+        const steps64 = expandTo64Steps(base, true);
+        const vels = base.map((on, sIdx) =>
           preset.velocities?.[idx]?.[sIdx] ?? (on && sIdx % 4 === 0 ? 114 : DEFAULT_STEP_VELOCITY)
         );
-        return { ...track, steps, velocities };
+        return {
+          ...track,
+          steps: steps64,
+          velocities: expandTo64Velocities(vels, steps64),
+        };
       });
       tracksRef.current = nextTracks;
       setTracks(nextTracks);
@@ -1030,11 +1337,20 @@ export const App: React.FC = () => {
   const handleSpeedDialSequencerChange = useCallback(
     (nextVal: number, delta: number) => {
       setSpeedDialValue(nextVal);
+      const ctrl = findControl('speedDial');
+
+      if (shiftActiveRef.current) {
+        const nextLen = dialValToLength(nextVal);
+        if (nextLen !== tracksRef.current[selectedSampleRef.current]?.stepLength) {
+          handleSetTrackLength(selectedSampleRef.current, nextLen);
+        }
+        return;
+      }
+
       const nextIdx = Math.min(
         KNOB_ATTRIBUTES.length - 1,
         Math.max(0, Math.round((nextVal / 127) * (KNOB_ATTRIBUTES.length - 1)))
       );
-      const ctrl = findControl('speedDial');
       pushLog('IN', ctrl, 'speedDial', nextVal, delta);
       const dialLed = Math.round((nextIdx / (KNOB_ATTRIBUTES.length - 1)) * 127);
       sendAndLogMidiOut(NOCTURN_MIDI.speedDialOut, dialLed, 'speedDial LED', ctrl);
@@ -1045,24 +1361,55 @@ export const App: React.FC = () => {
         syncHardwareLeds(selectedSampleRef.current, nextIdx, tracksRef.current, true);
       }
     },
-    [findControl, pushLog, sendAndLogMidiOut, syncHardwareLeds]
+    [findControl, handleSetTrackLength, pushLog, sendAndLogMidiOut, syncHardwareLeds]
   );
 
   const handleSequencerSpeedDialButton = useCallback(
     (pressed: boolean) => {
       setSpeedDialButton(pressed);
       if (pressed) {
-        handleTogglePlay();
+        shiftPressTimeRef.current = Date.now();
+        shiftActionUsedRef.current = false;
+        shiftActiveRef.current = true;
+        setShiftActive(true);
+        syncHardwareLeds(
+          selectedSampleRef.current,
+          selectedAttrIndexRef.current,
+          tracksRef.current,
+          true,
+          activePageRef.current,
+          true
+        );
+      } else {
+        const heldMs = Date.now() - shiftPressTimeRef.current;
+        const usedShift = shiftActionUsedRef.current;
+        shiftActiveRef.current = false;
+        setShiftActive(false);
+        syncHardwareLeds(
+          selectedSampleRef.current,
+          selectedAttrIndexRef.current,
+          tracksRef.current,
+          false,
+          activePageRef.current,
+          false
+        );
+        if (heldMs < 260 && !usedShift) {
+          handleTogglePlay();
+        }
       }
       pushLog('IN', findControl('speedDialButton'), 'speedDialButton', pressed ? 127 : 0);
     },
-    [findControl, handleTogglePlay, pushLog]
+    [findControl, handleTogglePlay, pushLog, syncHardwareLeds]
   );
 
   const handleSelectAttrIndex = useCallback(
     (idx: number) => {
       selectedAttrIndexRef.current = idx;
       setSelectedAttrIndex(idx);
+      if (shiftActiveRef.current) {
+        shiftActiveRef.current = false;
+        setShiftActive(false);
+      }
       const dialLed = Math.round((idx / (KNOB_ATTRIBUTES.length - 1)) * 127);
       sendAndLogMidiOut(
         NOCTURN_MIDI.speedDialOut,
@@ -1070,7 +1417,7 @@ export const App: React.FC = () => {
         'speedDial LED',
         findControl('speedDial')
       );
-      syncHardwareLeds(selectedSampleRef.current, idx, tracksRef.current, true);
+      syncHardwareLeds(selectedSampleRef.current, idx, tracksRef.current, true, activePageRef.current, false);
     },
     [findControl, sendAndLogMidiOut, syncHardwareLeds]
   );
@@ -1084,7 +1431,7 @@ export const App: React.FC = () => {
   const handleClearTrack = useCallback(
     (idx: number) => {
       const nextTracks = tracksRef.current.map((t) =>
-        t.index === idx ? { ...t, steps: Array(16).fill(false) } : t
+        t.index === idx ? { ...t, steps: Array(MAX_STEPS).fill(false) } : t
       );
       tracksRef.current = nextTracks;
       setTracks(nextTracks);
@@ -1208,7 +1555,6 @@ export const App: React.FC = () => {
       {/* Three-Zone Top Bar */}
       <header className="border-b border-zinc-800 bg-zinc-950/95 backdrop-blur sticky top-0 z-20">
         <div className="max-w-7xl mx-auto px-4 md:px-6 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Wordmark */}
           <button
             type="button"
             onClick={() => setActiveTab('sequencer')}
@@ -1218,7 +1564,6 @@ export const App: React.FC = () => {
             <span>Novation Nocturn</span>
           </button>
 
-          {/* Zone 2: Navigation Links */}
           <nav className="flex items-center gap-5 overflow-x-auto text-sm font-medium">
             {([
               { id: 'sequencer', label: 'Sequencer' },
@@ -1241,7 +1586,6 @@ export const App: React.FC = () => {
             ))}
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
           <div className="flex items-center shrink-0">
             {midiOutputs.length > 0 ? (
               <select
@@ -1296,6 +1640,9 @@ export const App: React.FC = () => {
               tracks={tracks}
               selectedSample={selectedSample}
               selectedAttrIndex={selectedAttrIndex}
+              activePage={activePage}
+              followPlayhead={followPlayhead}
+              shiftActive={shiftActive}
               isPlaying={isPlaying}
               currentStep={currentStep}
               sweepStep={sweepStep}
@@ -1313,6 +1660,12 @@ export const App: React.FC = () => {
               onTogglePlay={handleTogglePlay}
               onSelectSample={handleSelectSample}
               onSelectAttrIndex={handleSelectAttrIndex}
+              onSelectPage={handleSelectPage}
+              onSetTrackLength={handleSetTrackLength}
+              onSetAllTracksLength={handleSetAllTracksLength}
+              onCopyPageToNext={handleCopyPageToNext}
+              onToggleFollowPlayhead={handleToggleFollowPlayhead}
+              onToggleShift={handleToggleShift}
               onKnobParamChange={handleKnobParamChange}
               onKnobTouchChange={handleKnobTouch}
               onToggleStep={handleToggleStep}
@@ -1400,7 +1753,7 @@ export const App: React.FC = () => {
       <footer className="border-t border-zinc-900 px-4 md:px-6 py-3">
         <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500">
           <span>Novation Nocturn Autocrap Step Sequencer · v{APP_VERSION}</span>
-          <span>Spacebar to play/stop · MIDI Out Ch {chaseSettings.midiOutChannel}</span>
+          <span>Spacebar to play/stop · Hold CC 81 for SHIFT · MIDI Out Ch {chaseSettings.midiOutChannel}</span>
         </div>
       </footer>
     </div>

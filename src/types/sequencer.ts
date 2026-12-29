@@ -38,14 +38,17 @@ export type SynthVoiceKind =
   | 'rim'
   | 'fmPerc';
 
+export type StepLength = 16 | 32 | 64;
+
 export interface SampleTrack {
   index: number; // 0..7 (K1..K8)
   name: string;
   voiceKind: SynthVoiceKind;
   customSampleName: string | null;
   muted: boolean;
-  steps: boolean[]; // 16 steps (B1..B16)
-  velocities: number[]; // 16 step velocities (12..127)
+  stepLength: StepLength; // per-lane length: 16, 32, or 64 steps
+  steps: boolean[]; // always 64 slots allocated (0..63)
+  velocities: number[]; // always 64 slots allocated (12..127)
   params: SampleParams;
   accentHex: string;
 }
@@ -55,7 +58,7 @@ export interface PatternPreset {
   name: string;
   bpm: number;
   swing: number;
-  patterns: boolean[][]; // 8 x 16
+  patterns: boolean[][]; // 8 x 16 (tiled or placed into 64 slots)
   velocities?: number[][]; // optional 8 x 16
 }
 
@@ -68,6 +71,7 @@ export interface SavedPattern {
   tracks: Array<{
     index: number;
     muted: boolean;
+    stepLength?: StepLength;
     steps: boolean[];
     velocities: number[];
     params: SampleParams;
@@ -84,7 +88,7 @@ export interface LedChaseSettings {
   midiOutChannel: number; // 1..16 (1-indexed; raw status = 0xB0 | (ch - 1))
   autoDetectChannel: boolean;
   ledOnValue: number; // 127 or 1
-  paceMs: number; // 0..10 ms spacing between bulk USB LED writes
+  paceMs: number; // 0..8 ms spacing between bulk USB LED writes
 }
 
 export type CrossfaderTarget = 'swing' | 'masterVolume' | 'fxMix';

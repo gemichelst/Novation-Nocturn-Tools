@@ -170,6 +170,8 @@ export const PATTERN_PRESETS: PatternPreset[] = [
 ];
 
 export const DEFAULT_STEP_VELOCITY = 96;
+export const MAX_STEPS = 64;
+export const STEP_LENGTHS = [16, 32, 64] as const;
 
 export const DEFAULT_LED_CHASE_SETTINGS = {
   mode: 'pulseOn' as const,
@@ -191,97 +193,83 @@ function makeVelocities(steps: boolean[]): number[] {
   });
 }
 
+/** Pads a 16/32/64-step array cleanly to 64 steps (repeating the base bar into upper bars if shorter). */
+export function expandTo64Steps(src: boolean[], tileWhenExpanding = true): boolean[] {
+  const out = Array(MAX_STEPS).fill(false);
+  const len = Math.max(1, src.length);
+  for (let i = 0; i < MAX_STEPS; i++) {
+    if (i < src.length) {
+      out[i] = Boolean(src[i]);
+    } else if (tileWhenExpanding) {
+      out[i] = Boolean(src[i % len]);
+    }
+  }
+  return out;
+}
+
+export function expandTo64Velocities(src: number[], steps64: boolean[]): number[] {
+  const out = Array(MAX_STEPS).fill(DEFAULT_STEP_VELOCITY);
+  const len = Math.max(1, src.length);
+  for (let i = 0; i < MAX_STEPS; i++) {
+    const raw = i < src.length ? src[i] : src[i % len];
+    if (typeof raw === 'number' && !Number.isNaN(raw)) {
+      out[i] = Math.max(12, Math.min(127, Math.round(raw)));
+    } else {
+      out[i] = steps64[i] && i % 4 === 0 ? 114 : DEFAULT_STEP_VELOCITY;
+    }
+  }
+  return out;
+}
+
 export function createInitialTracks(): SampleTrack[] {
   const house = PATTERN_PRESETS[0].patterns;
+  const makeTrack = (
+    index: number,
+    name: string,
+    voiceKind: SampleTrack['voiceKind'],
+    accentHex: string,
+    basePattern: boolean[],
+    params: SampleTrack['params']
+  ): SampleTrack => {
+    const steps64 = expandTo64Steps(basePattern, true);
+    return {
+      index,
+      name,
+      voiceKind,
+      customSampleName: null,
+      muted: false,
+      stepLength: 16,
+      steps: steps64,
+      velocities: expandTo64Velocities(makeVelocities(basePattern), steps64),
+      accentHex,
+      params,
+    };
+  };
 
   return [
-    {
-      index: 0,
-      name: 'Kick',
-      voiceKind: 'kick',
-      customSampleName: null,
-      muted: false,
-      steps: [...house[0]],
-      velocities: makeVelocities(house[0]),
-      accentHex: '#f59e0b',
-      params: { volume: 112, attack: 0, decay: 44, sustain: 0, release: 28, filter: 118, reverb: 6, delay: 0 },
-    },
-    {
-      index: 1,
-      name: 'Snare',
-      voiceKind: 'snare',
-      customSampleName: null,
-      muted: false,
-      steps: [...house[1]],
-      velocities: makeVelocities(house[1]),
-      accentHex: '#fb923c',
-      params: { volume: 96, attack: 0, decay: 38, sustain: 0, release: 24, filter: 108, reverb: 24, delay: 8 },
-    },
-    {
-      index: 2,
-      name: 'Closed Hat',
-      voiceKind: 'closedHat',
-      customSampleName: null,
-      muted: false,
-      steps: [...house[2]],
-      velocities: makeVelocities(house[2]),
-      accentHex: '#facc15',
-      params: { volume: 82, attack: 0, decay: 18, sustain: 0, release: 12, filter: 122, reverb: 14, delay: 18 },
-    },
-    {
-      index: 3,
-      name: 'Open Hat',
-      voiceKind: 'openHat',
-      customSampleName: null,
-      muted: false,
-      steps: [...house[3]],
-      velocities: makeVelocities(house[3]),
-      accentHex: '#eab308',
-      params: { volume: 78, attack: 0, decay: 58, sustain: 10, release: 42, filter: 120, reverb: 22, delay: 24 },
-    },
-    {
-      index: 4,
-      name: 'Clap',
-      voiceKind: 'clap',
-      customSampleName: null,
-      muted: false,
-      steps: [...house[4]],
-      velocities: makeVelocities(house[4]),
-      accentHex: '#f97316',
-      params: { volume: 90, attack: 2, decay: 40, sustain: 0, release: 30, filter: 104, reverb: 34, delay: 14 },
-    },
-    {
-      index: 5,
-      name: 'Low Tom',
-      voiceKind: 'lowTom',
-      customSampleName: null,
-      muted: false,
-      steps: [...house[5]],
-      velocities: makeVelocities(house[5]),
-      accentHex: '#fb7185',
-      params: { volume: 88, attack: 0, decay: 52, sustain: 0, release: 36, filter: 86, reverb: 20, delay: 12 },
-    },
-    {
-      index: 6,
-      name: 'Rimshot',
-      voiceKind: 'rim',
-      customSampleName: null,
-      muted: false,
-      steps: [...house[6]],
-      velocities: makeVelocities(house[6]),
-      accentHex: '#38bdf8',
-      params: { volume: 84, attack: 0, decay: 22, sustain: 0, release: 14, filter: 112, reverb: 28, delay: 32 },
-    },
-    {
-      index: 7,
-      name: 'FM Perc',
-      voiceKind: 'fmPerc',
-      customSampleName: null,
-      muted: false,
-      steps: [...house[7]],
-      velocities: makeVelocities(house[7]),
-      accentHex: '#34d399',
-      params: { volume: 76, attack: 0, decay: 34, sustain: 6, release: 26, filter: 100, reverb: 36, delay: 42 },
-    },
+    makeTrack(0, 'Kick', 'kick', '#f59e0b', house[0], {
+      volume: 112, attack: 0, decay: 44, sustain: 0, release: 28, filter: 118, reverb: 6, delay: 0,
+    }),
+    makeTrack(1, 'Snare', 'snare', '#fb923c', house[1], {
+      volume: 96, attack: 0, decay: 38, sustain: 0, release: 24, filter: 108, reverb: 24, delay: 8,
+    }),
+    makeTrack(2, 'Closed Hat', 'closedHat', '#facc15', house[2], {
+      volume: 82, attack: 0, decay: 18, sustain: 0, release: 12, filter: 122, reverb: 14, delay: 18,
+    }),
+    makeTrack(3, 'Open Hat', 'openHat', '#eab308', house[3], {
+      volume: 78, attack: 0, decay: 58, sustain: 10, release: 42, filter: 120, reverb: 22, delay: 24,
+    }),
+    makeTrack(4, 'Clap', 'clap', '#f97316', house[4], {
+      volume: 90, attack: 2, decay: 40, sustain: 0, release: 30, filter: 104, reverb: 34, delay: 14,
+    }),
+    makeTrack(5, 'Low Tom', 'lowTom', '#fb7185', house[5], {
+      volume: 88, attack: 0, decay: 52, sustain: 0, release: 36, filter: 86, reverb: 20, delay: 12,
+    }),
+    makeTrack(6, 'Rimshot', 'rim', '#38bdf8', house[6], {
+      volume: 84, attack: 0, decay: 22, sustain: 0, release: 14, filter: 112, reverb: 28, delay: 32,
+    }),
+    makeTrack(7, 'FM Perc', 'fmPerc', '#34d399', house[7], {
+      volume: 76, attack: 0, decay: 34, sustain: 6, release: 26, filter: 100, reverb: 36, delay: 42,
+    }),
   ];
 }
