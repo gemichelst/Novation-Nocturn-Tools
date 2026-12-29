@@ -91,6 +91,7 @@ const BEAT_GROUPS = [
 ];
 
 const CHASE_MODES: Array<{ id: LedChaseMode; label: string }> = [
+  { id: 'glowTrail', label: 'Smooth Trail (Comet)' },
   { id: 'pulseOn', label: 'Running Light (Pulse On)' },
   { id: 'invert', label: 'TR Invert' },
   { id: 'offOnly', label: 'Empty Steps Only' },
@@ -176,6 +177,28 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
       : activeTrackStep >= pageOffset && activeTrackStep < pageOffset + 16
         ? activeTrackStep - pageOffset
         : -1;
+  const prevLocalPlayhead =
+    chaseSettings.mode === 'glowTrail' && visibleLocalPlayhead >= 0
+      ? visibleLocalPlayhead === 0
+        ? sweepStep >= 0
+          ? -1
+          : 15
+        : visibleLocalPlayhead - 1
+      : -1;
+
+  // Dynamic BPM-synced pulse timing for compositor-only animations
+  const sixteenthMs = Math.round((60 / Math.max(40, bpm) / 4) * 1000);
+  const pulseMs = Math.max(115, Math.min(340, Math.round(sixteenthMs * 0.95)));
+  const haloMs = Math.max(
+    180,
+    Math.min(540, Math.round(sixteenthMs * (chaseSettings.mode === 'glowTrail' ? 1.85 : 1.35)))
+  );
+  const isQuarterBeat = isPlaying && currentStep >= 0 && currentStep % 4 === 0;
+  const isDownbeat = isPlaying && currentStep >= 0 && currentStep % 16 === 0;
+  const animStyle = {
+    '--step-pulse-ms': `${pulseMs}ms`,
+    '--step-halo-ms': `${haloMs}ms`,
+  } as React.CSSProperties;
 
   const speedDialDisplayVal = shiftActive
     ? lengthToDialVal(activeTrack.stepLength)
@@ -230,7 +253,7 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5" style={animStyle}>
       {/* Transport & Pattern Bar */}
       <div className="rounded-xl bg-zinc-900 border border-zinc-800 p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3">
@@ -247,7 +270,16 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
             {isPlaying ? 'Stop' : 'Play'}
           </button>
 
-          <div className="px-3 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 font-mono tabular-nums text-sm text-zinc-100 whitespace-nowrap shrink-0">
+          <div
+            key={isQuarterBeat ? `beat-${currentStep}` : 'idle-step'}
+            className={`px-3 py-1.5 rounded-lg bg-zinc-950 border font-mono tabular-nums text-sm whitespace-nowrap shrink-0 transition-colors ${
+              isDownbeat
+                ? 'border-amber-300 text-amber-200 pad-glow-armed seq-beat-pulse'
+                : isQuarterBeat
+                  ? 'border-amber-400/60 text-zinc-100 seq-beat-pulse'
+                  : 'border-zinc-800 text-zinc-100'
+            }`}
+          >
             Step {activeTrackStep >= 0 ? String(activeTrackStep + 1).padStart(2, '0') : '--'} / {activeTrack.stepLength}
           </div>
 
@@ -493,15 +525,29 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
             {tracks.map((track) => {
               const isSelected = track.index === selectedSample;
               const midiVal = track.params[activeAttr.key];
+              const laneHitNow =
+                isPlaying &&
+                currentStep >= 0 &&
+                !track.muted &&
+                Boolean(track.steps[currentStep % track.stepLength]);
               return (
                 <div
                   key={track.index}
-                  className={`rounded-xl p-2.5 flex flex-col items-center justify-between gap-2 transition-colors border ${
+                  className={`relative rounded-xl p-2.5 flex flex-col items-center justify-between gap-2 transition-colors border ${
                     isSelected
                       ? 'bg-zinc-800/80 border-amber-400'
-                      : 'bg-zinc-950 border-zinc-800 hover:border-zinc-700'
+                      : laneHitNow
+                        ? 'bg-zinc-900 border-amber-400/70'
+                        : 'bg-zinc-950 border-zinc-800 hover:border-zinc-700'
                   }`}
                 >
+                  {laneHitNow && (
+                    <span
+                      key={`hit-${track.index}-${currentStep}`}
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 rounded-xl border border-amber-300/90 pad-glow-armed seq-lane-flash"
+                    />
+                  )}
                   <button
                     type="button"
                     onClick={() => onSelectSample(track.index, true)}
@@ -695,7 +741,10 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                   >
                     {p * 16 + 1}–{p * 16 + 16}
                     {isPlayingHere && (
-                      <span className="absolute inset-x-1 bottom-0.5 h-0.5 rounded-full bg-amber-400" />
+                      <span
+                        aria-hidden="true"
+                        className="absolute inset-x-1 bottom-0.5 h-0.5 rounded-full bg-amber-300 led-glow-amber"
+                      />
                     )}
                   </button>
                 );
@@ -760,6 +809,88 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                 {activeTrack.steps.slice(0, activeTrack.stepLength).filter(Boolean).length} active steps
               </span>
             </div>
+          </div>
+
+          {/* Hardware Nocturn 16-LED Mirror Strip (CC 112–127) */}
+          <div className="rounded-xl bg-zinc-950 border border-zinc-800/90 px-3 py-2 flex flex-wrap items-center justify-between gap-3">
+            <span className="text-[11px] font-mono text-zinc-400 whitespace-nowrap">
+              {shiftActive ? 'Hardware LEDs (SHIFT)' : `Hardware LEDs · Ch ${chaseSettings.midiOutChannel}`}
+            </span>
+            <div
+              className="grid gap-1.5 flex-1 max-w-2xl"
+              style={{ gridTemplateColumns: 'repeat(16, minmax(0, 1fr))' }}
+            >
+              {Array.from({ length: 16 }, (_, localIdx) => {
+                if (shiftActive) {
+                  const lenBtn = activeTrack.stepLength === 16 ? 13 : activeTrack.stepLength === 32 ? 14 : 15;
+                  const shiftLit =
+                    localIdx === activePage ||
+                    (localIdx === 7 && followPlayhead) ||
+                    localIdx === lenBtn;
+                  const shiftColor =
+                    localIdx < 4
+                      ? 'bg-cyan-300 led-glow-cyan'
+                      : localIdx === 7
+                        ? 'bg-emerald-300 led-glow-emerald'
+                        : 'bg-amber-300 led-glow-amber';
+                  return (
+                    <div key={localIdx} className="flex items-center justify-center h-4">
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full transition-colors ${
+                          shiftLit ? shiftColor : 'bg-zinc-800'
+                        }`}
+                      />
+                    </div>
+                  );
+                }
+
+                const globalIdx = pageOffset + localIdx;
+                const isOn = activeTrack.steps[globalIdx];
+                const isCurrent = visibleLocalPlayhead === localIdx;
+                const isTrail =
+                  !isCurrent &&
+                  prevLocalPlayhead === localIdx &&
+                  !isOn &&
+                  chaseSettings.mode === 'glowTrail';
+                const chaseOffOnlySkip = chaseSettings.mode === 'offOnly' && isOn;
+                const activeChase = isCurrent && chaseSettings.mode !== 'off' && !chaseOffOnlySkip;
+
+                const hwLit = activeChase
+                  ? chaseSettings.mode === 'invert'
+                    ? !isOn
+                    : true
+                  : isOn || isTrail;
+
+                let dotClass = 'bg-zinc-800';
+                if (activeChase && hwLit) {
+                  dotClass = isOn ? 'bg-white led-glow-amber-strong' : 'bg-zinc-100 led-glow-white';
+                } else if (isTrail) {
+                  dotClass = 'bg-amber-300/65 led-glow-amber';
+                } else if (isOn && hwLit) {
+                  dotClass = 'bg-amber-400 led-glow-amber';
+                }
+
+                return (
+                  <div key={localIdx} className="relative flex items-center justify-center h-4">
+                    {activeChase && hwLit && (
+                      <span
+                        key={`rip-${localIdx}-${currentStep}-${sweepStep}`}
+                        aria-hidden="true"
+                        className={`pointer-events-none absolute w-2.5 h-2.5 rounded-full seq-mirror-ripple ${
+                          isOn ? 'bg-amber-300/80' : 'bg-zinc-200/70'
+                        }`}
+                      />
+                    )}
+                    <span
+                      className={`relative w-2.5 h-2.5 rounded-full transition-opacity duration-100 ${dotClass}`}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+            <span className="text-[11px] font-mono text-zinc-500 whitespace-nowrap hidden sm:inline">
+              {chaseSettings.beatRingPulse && isPlaying ? 'CC 80 Beat Pulse' : `LED ON ${chaseSettings.ledOnValue}`}
+            </span>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
@@ -828,6 +959,10 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                   const isOn = activeTrack.steps[globalIdx];
                   const velocity = activeTrack.velocities[globalIdx] ?? 96;
                   const isCurrent = visibleLocalPlayhead === localIdx;
+                  const isTrail =
+                    !isCurrent &&
+                    prevLocalPlayhead === localIdx &&
+                    chaseSettings.mode === 'glowTrail';
                   const isQuarter = localIdx % 4 === 0;
 
                   const chaseOffOnlySkip = chaseSettings.mode === 'offOnly' && isOn;
@@ -838,18 +973,23 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
 
                   if (isOn && showChase) {
                     if (chaseSettings.mode === 'invert') {
-                      btnStyle = 'bg-zinc-900 border-white text-zinc-100';
-                      ledStyle = 'bg-zinc-600';
+                      btnStyle = 'bg-zinc-900 border-white text-zinc-100 pad-glow-active-off';
+                      ledStyle = 'bg-zinc-500';
                     } else {
-                      btnStyle = 'bg-amber-300 border-white text-zinc-950';
-                      ledStyle = 'bg-white';
+                      btnStyle = 'bg-amber-300 border-white text-zinc-950 pad-glow-active-on';
+                      ledStyle = 'bg-white led-glow-amber-strong';
                     }
                   } else if (isOn) {
-                    btnStyle = 'bg-amber-500/20 border-amber-400 text-amber-100';
-                    ledStyle = 'bg-amber-400';
+                    btnStyle = isTrail
+                      ? 'bg-amber-400/30 border-amber-300 text-amber-50 pad-glow-trail'
+                      : 'bg-amber-500/20 border-amber-400 text-amber-100 pad-glow-armed';
+                    ledStyle = isTrail ? 'bg-amber-200 led-glow-amber-strong' : 'bg-amber-400 led-glow-amber';
                   } else if (showChase) {
-                    btnStyle = 'bg-zinc-700 border-zinc-200 text-white';
-                    ledStyle = 'bg-zinc-100';
+                    btnStyle = 'bg-zinc-700 border-zinc-100 text-white pad-glow-active-off';
+                    ledStyle = 'bg-white led-glow-white';
+                  } else if (isTrail) {
+                    btnStyle = 'bg-amber-500/10 border-amber-400/50 text-amber-200 pad-glow-trail';
+                    ledStyle = 'bg-amber-300/70 led-glow-amber';
                   }
 
                   return (
@@ -859,10 +999,26 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                       onClick={() => onToggleStep(selectedSample, globalIdx)}
                       aria-label={`Step ${globalIdx + 1} ${isOn ? 'on' : 'off'}`}
                       aria-pressed={isOn}
-                      className={`min-h-[84px] rounded-xl border flex flex-col items-center justify-between py-2 px-1 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${btnStyle}`}
+                      className={`relative min-h-[84px] rounded-xl border flex flex-col items-center justify-between py-2 px-1 select-none transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${btnStyle} ${
+                        showChase ? 'seq-step-hit z-10' : ''
+                      }`}
                     >
-                      <span className={`w-6 h-1.5 rounded-full ${ledStyle}`} />
-                      <div className="flex flex-col items-center leading-tight">
+                      {showChase && (
+                        <span
+                          key={`halo-${localIdx}-${currentStep}-${sweepStep}`}
+                          aria-hidden="true"
+                          className={`pointer-events-none absolute inset-0 rounded-xl border-2 seq-step-halo ${
+                            isOn ? 'border-amber-200 led-glow-amber-strong' : 'border-zinc-200/80 led-glow-white'
+                          }`}
+                        />
+                      )}
+                      <span
+                        key={showChase ? `led-${localIdx}-${currentStep}-${sweepStep}` : undefined}
+                        className={`relative w-7 h-1.5 rounded-full transition-colors duration-100 ${ledStyle} ${
+                          showChase ? 'seq-led-pulse' : ''
+                        }`}
+                      />
+                      <div className="relative flex flex-col items-center leading-tight">
                         <span className="font-mono tabular-nums text-sm font-semibold">
                           {globalIdx + 1}
                         </span>
@@ -872,10 +1028,18 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                           </span>
                         )}
                       </div>
-                      <div className="w-full px-1.5 space-y-1">
+                      <div className="relative w-full px-1.5 space-y-1">
                         <div className="w-full h-1 rounded-full bg-black/40 overflow-hidden">
                           <div
-                            className={`h-full ${isOn ? 'bg-amber-400' : 'bg-zinc-700'}`}
+                            className={`h-full ${
+                              isOn && showChase
+                                ? 'bg-zinc-950/70'
+                                : isOn
+                                  ? 'bg-amber-400'
+                                  : showChase
+                                    ? 'bg-zinc-100'
+                                    : 'bg-zinc-700'
+                            }`}
                             style={{ width: `${Math.round((velocity / 127) * 100)}%` }}
                           />
                         </div>
@@ -906,6 +1070,7 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                 {Array.from({ length: 16 }, (_, localIdx) => {
                   const globalIdx = pageOffset + localIdx;
                   const isOn = activeTrack.steps[globalIdx];
+                  const isCurrentVel = visibleLocalPlayhead === localIdx;
                   const vel = activeTrack.velocities[globalIdx] ?? 96;
                   const pct = Math.round((vel / 127) * 100);
                   return (
@@ -946,18 +1111,42 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                             onVelocityChange(selectedSample, globalIdx, Math.max(12, vel - 6));
                           }
                         }}
-                        className="w-full h-14 rounded-md bg-zinc-900 border border-zinc-800 relative flex items-end cursor-ns-resize overflow-hidden focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400"
+                        className={`w-full h-14 rounded-md bg-zinc-900 border relative flex items-end cursor-ns-resize overflow-hidden focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400 transition-colors duration-100 ${
+                          isCurrentVel
+                            ? isOn
+                              ? 'border-amber-200 led-glow-amber'
+                              : 'border-zinc-400'
+                            : 'border-zinc-800'
+                        }`}
                         title={`Step ${globalIdx + 1}: velocity ${vel}`}
                       >
                         <div
-                          className={`w-full ${isOn ? 'bg-amber-500' : 'bg-zinc-700/70'}`}
+                          className={`w-full ${
+                            isCurrentVel && isOn
+                              ? 'bg-amber-200'
+                              : isOn
+                                ? 'bg-amber-500'
+                                : isCurrentVel
+                                  ? 'bg-zinc-500/90'
+                                  : 'bg-zinc-700/70'
+                          }`}
                           style={{ height: `${pct}%` }}
                         />
-                        <span className="absolute inset-x-0 top-0.5 text-center font-mono tabular-nums text-[9px] text-zinc-300 pointer-events-none">
+                        <span
+                          className={`absolute inset-x-0 top-0.5 text-center font-mono tabular-nums text-[9px] pointer-events-none ${
+                            isCurrentVel ? 'text-white font-semibold' : 'text-zinc-300'
+                          }`}
+                        >
                           {vel}
                         </span>
                       </div>
-                      <span className="text-[9px] font-mono text-zinc-500">{globalIdx + 1}</span>
+                      <span
+                        className={`text-[9px] font-mono ${
+                          isCurrentVel ? 'text-amber-300 font-semibold' : 'text-zinc-500'
+                        }`}
+                      >
+                        {globalIdx + 1}
+                      </span>
                     </div>
                   );
                 })}
@@ -1114,6 +1303,21 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
               />
               <span>Auto-match incoming Nocturn MIDI channel (0-idx 13 → Ch 14 / 0xBD)</span>
             </label>
+
+            <label className="inline-flex items-center gap-2 cursor-pointer whitespace-nowrap">
+              <input
+                type="checkbox"
+                checked={chaseSettings.beatRingPulse}
+                onChange={(e) =>
+                  onChaseSettingsChange({
+                    ...chaseSettings,
+                    beatRingPulse: e.target.checked,
+                  })
+                }
+                className="rounded border-zinc-600 bg-zinc-950 accent-amber-400"
+              />
+              <span>Pulse Speed Dial ring on beat (CC 80)</span>
+            </label>
           </div>
         </div>
 
@@ -1250,17 +1454,17 @@ const StepSequencerTabInner: React.FC<StepSequencerTabProps> = ({
                         disabled={!inBounds}
                         onClick={() => onToggleStep(track.index, globalIdx)}
                         aria-label={`${track.name} step ${globalIdx + 1}`}
-                        className={`h-7 rounded relative overflow-hidden ${barSep} ${
+                        className={`h-7 rounded relative overflow-hidden transition-colors duration-75 ${barSep} ${
                           !inBounds
                             ? 'bg-zinc-950/40 border border-zinc-900 cursor-not-allowed'
                             : isOn && isCurrent
-                              ? 'bg-amber-200'
+                              ? 'bg-amber-200 border border-white led-glow-amber-strong seq-step-hit z-10'
                               : isOn
                                 ? track.muted
                                   ? 'bg-zinc-700'
                                   : 'bg-zinc-900 border border-amber-500/60 hover:border-amber-300'
                                 : isCurrent
-                                  ? 'bg-zinc-600'
+                                  ? 'bg-zinc-500 border border-zinc-200 led-glow-white'
                                   : globalIdx % 4 === 0
                                     ? 'bg-zinc-800 hover:bg-zinc-700'
                                     : 'bg-zinc-950 hover:bg-zinc-800 border border-zinc-800/80'

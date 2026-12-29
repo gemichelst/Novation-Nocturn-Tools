@@ -1,10 +1,17 @@
 # Novation Nocturn Autocrap — Step Sequencer & MIDI Workbench
 
-**Current Version:** `1.4.0`
+**Current Version:** `1.5.0`
 
 Turn the classic **Novation Nocturn** USB MIDI controller (via the `autocrap` driver bridge) into a **16 / 32 / 64-step polymetric drum machine & sample sequencer**, alongside a virtual hardware debugger, JSON mapping editor, and macOS LaunchDaemon generator.
 
-## Features (v1.4.0)
+## Features (v1.5.0)
+
+### Smooth Pulse Animations & Glowing Hardware/Software LEDs
+- **GPU-Accelerated Pulse & Optical Glow**: Currently playing active steps trigger BPM-synced scale pulses, expanding halo rings, bright diffuser LED bars, glowing velocity bar caps, and high-contrast glowing playhead cells across both **Page** and **Full 32/64-Step** matrix views (with full `prefers-reduced-motion` support and zero audio stutter).
+- **Per-Lane Hit Flash (`K1`–`K8`)**: Sample encoder cards flash crisply on every unmuted step hit so you can see the whole kit groove in real time, and the transport step counter pulses on quarter-note beats with an amber downbeat highlight.
+- **16-LED Nocturn Hardware Mirror Strip**: Live indicator row directly above the 16 step pads mirroring the exact LED state sent over MIDI (`CC 112–127`, including `SHIFT` overlay, comet trail, and expanding active-step ripples).
+- **`Smooth Trail (Comet)` Running Light Mode**: New default hardware chase mode that smoothly overlaps adjacent physical Nocturn LEDs as the playhead sweeps, with overlap-safe per-button restore timers so no LEDs ever stick or flicker.
+- **Physical Speed Dial Beat Ring Pulse (`CC 80`)**: Optional lightweight 2-CC pulse per quarter note on the Nocturn's Speed Dial LED collar (with strong downbeat accent), automatically restoring the active attribute ring position.
 
 ### 16 / 32 / 64 Steps & Speed Dial `SHIFT` Mode
 - **Per-Lane 16, 32, or 64 Steps (Polymetric!)**: Each of the 8 sample lanes (`K1`–`K8`) stores up to 64 steps and plays at its own independent length (`16`, `32`, or `64`), so you can pair a 16-step kick against a 32-step snare or 64-step percussion loop. Use **Apply to All** to resize every lane at once.
@@ -44,6 +51,12 @@ Turn the classic **Novation Nocturn** USB MIDI controller (via the `autocrap` dr
 | `xfader` | In | `[72, 73]` (8-bit) | Swing, Master Volume, or FX Return | — |
 
 ## Changelog
+
+### `1.5.0` — 2026-12-29
+- **Added**: BPM-synced GPU-composited **pulse animations & glowing LED indicators** for the active step pad, LED bar, expanding halo ring, velocity lane bar, 8-lane matrix playhead, transport beat counter, and `K1–K8` sample lane hit flash (respects `prefers-reduced-motion`).
+- **Added**: Live **16-LED Nocturn Hardware Mirror Strip** above the step pads showing the exact MIDI OUT LED state (normal & `SHIFT` modes) with active ripple rings.
+- **Added**: **`Smooth Trail (Comet)`** hardware running light mode (new default) with overlap-safe per-button LED restore timers, plus optional **Pulse Speed Dial ring on beat (`CC 80`)** for physical hardware feedback.
+- **Updated**: Bumped version to `1.5.0`.
 
 ### `1.4.0` — 2026-12-29
 - **Added**: Full **16 / 32 / 64-step polymetric support** per sample lane (`K1`–`K8`), **Apply to All** length button, smart bar tiling on expansion, and **Copy → Next** page duplication.

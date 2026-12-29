@@ -78,7 +78,7 @@ export interface SavedPattern {
   }>;
 }
 
-export type LedChaseMode = 'invert' | 'pulseOn' | 'offOnly' | 'off';
+export type LedChaseMode = 'glowTrail' | 'invert' | 'pulseOn' | 'offOnly' | 'off';
 
 export interface LedChaseSettings {
   mode: LedChaseMode;
@@ -89,6 +89,7 @@ export interface LedChaseSettings {
   autoDetectChannel: boolean;
   ledOnValue: number; // 127 or 1
   paceMs: number; // 0..8 ms spacing between bulk USB LED writes
+  beatRingPulse: boolean; // pulse physical Speed Dial LED ring (CC 80) on quarter-note beats
 }
 
 export type CrossfaderTarget = 'swing' | 'masterVolume' | 'fxMix';

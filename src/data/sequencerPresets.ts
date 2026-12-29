@@ -174,8 +174,8 @@ export const MAX_STEPS = 64;
 export const STEP_LENGTHS = [16, 32, 64] as const;
 
 export const DEFAULT_LED_CHASE_SETTINGS = {
-  mode: 'pulseOn' as const,
-  gatePercent: 60,
+  mode: 'glowTrail' as const,
+  gatePercent: 65,
   autoSelectOnKnobTurn: true,
   syncOnEveryEvent: true,
   // In Rust autocrap configs "channel": 13 is 0-indexed (0xB0 | 13 = 0xBD = MIDI Ch 14).
@@ -184,6 +184,7 @@ export const DEFAULT_LED_CHASE_SETTINGS = {
   autoDetectChannel: true,
   ledOnValue: 127,
   paceMs: 2,
+  beatRingPulse: true,
 };
 
 function makeVelocities(steps: boolean[]): number[] {

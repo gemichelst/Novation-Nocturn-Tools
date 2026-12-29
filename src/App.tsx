@@ -43,7 +43,7 @@ import { LaunchDaemonTab } from './components/LaunchDaemonTab';
 
 type TabKey = 'sequencer' | 'controller' | 'config' | 'daemon';
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 const SAVED_PATTERNS_KEY = 'nocturn_saved_patterns_v1';
 const CHASE_SETTINGS_KEY = 'nocturn_led_chase_v2';
 const MAX_LOGS = 48;
@@ -71,6 +71,7 @@ function loadChaseSettings(): LedChaseSettings {
     const parsed = JSON.parse(raw) as Partial<LedChaseSettings>;
     return {
       mode:
+        parsed.mode === 'glowTrail' ||
         parsed.mode === 'invert' ||
         parsed.mode === 'pulseOn' ||
         parsed.mode === 'offOnly' ||
@@ -102,6 +103,10 @@ function loadChaseSettings(): LedChaseSettings {
         typeof parsed.paceMs === 'number'
           ? Math.max(0, Math.min(8, Math.round(parsed.paceMs)))
           : DEFAULT_LED_CHASE_SETTINGS.paceMs,
+      beatRingPulse:
+        typeof parsed.beatRingPulse === 'boolean'
+          ? parsed.beatRingPulse
+          : DEFAULT_LED_CHASE_SETTINGS.beatRingPulse,
     };
   } catch {
     return { ...DEFAULT_LED_CHASE_SETTINGS };
@@ -190,7 +195,8 @@ export const App: React.FC = () => {
   // Paced LED sync & running light timers
   const ledQueueTimersRef = useRef<number[]>([]);
   const visualTimersRef = useRef<number[]>([]);
-  const gateRestoreTimersRef = useRef<number[]>([]);
+  const gateRestoreTimersRef = useRef<(number | null)[]>(Array(16).fill(null));
+  const dialRestoreTimerRef = useRef<number | null>(null);
   const sweepTimerRef = useRef<number | null>(null);
   const xfaderCoarseRef = useRef<number>(0);
 
@@ -259,7 +265,10 @@ export const App: React.FC = () => {
     return () => {
       clearLedQueue();
       for (const id of visualTimersRef.current) window.clearTimeout(id);
-      for (const id of gateRestoreTimersRef.current) window.clearTimeout(id);
+      for (const id of gateRestoreTimersRef.current) {
+        if (id !== null) window.clearTimeout(id);
+      }
+      if (dialRestoreTimerRef.current !== null) window.clearTimeout(dialRestoreTimerRef.current);
       if (sweepTimerRef.current !== null) window.clearTimeout(sweepTimerRef.current);
       if (logFlushTimerRef.current !== null) window.clearTimeout(logFlushTimerRef.current);
     };
@@ -471,8 +480,15 @@ export const App: React.FC = () => {
     if (!isPlaying) {
       for (const id of visualTimersRef.current) window.clearTimeout(id);
       visualTimersRef.current = [];
-      for (const id of gateRestoreTimersRef.current) window.clearTimeout(id);
-      gateRestoreTimersRef.current = [];
+      for (let i = 0; i < gateRestoreTimersRef.current.length; i++) {
+        const id = gateRestoreTimersRef.current[i];
+        if (id !== null) window.clearTimeout(id);
+        gateRestoreTimersRef.current[i] = null;
+      }
+      if (dialRestoreTimerRef.current !== null) {
+        window.clearTimeout(dialRestoreTimerRef.current);
+        dialRestoreTimerRef.current = null;
+      }
       setCurrentStep(-1);
 
       if (selectedOutputIdRef.current && !shiftActiveRef.current) {
@@ -488,6 +504,10 @@ export const App: React.FC = () => {
             );
           }
         }
+        const dialLed = Math.round(
+          (selectedAttrIndexRef.current / (KNOB_ATTRIBUTES.length - 1)) * 127
+        );
+        sendMidiCc(NOCTURN_MIDI.speedDialOut, dialLed, midiOutChannel);
       }
       return;
     }
@@ -548,21 +568,34 @@ export const App: React.FC = () => {
           const localBtn = trackStep - viewOffset;
           const isCurrentOn = activeTrack.steps[trackStep];
           const shouldBlink =
+            chase.mode === 'glowTrail' ||
             chase.mode === 'invert' ||
             chase.mode === 'pulseOn' ||
             (chase.mode === 'offOnly' && !isCurrentOn);
 
           if (shouldBlink) {
+            const existingBtnTimer = gateRestoreTimersRef.current[localBtn];
+            if (existingBtnTimer !== null) {
+              window.clearTimeout(existingBtnTimer);
+              gateRestoreTimersRef.current[localBtn] = null;
+            }
+
             const blinkVal =
-              chase.mode === 'pulseOn'
+              chase.mode === 'pulseOn' || chase.mode === 'glowTrail'
                 ? chase.ledOnValue
                 : isCurrentOn
                   ? 0
                   : chase.ledOnValue;
             sendMidiCc(NOCTURN_MIDI.buttonOutBase + localBtn, blinkVal, chase.midiOutChannel);
 
-            const gateMs = Math.max(20, stepDurSec * 1000 * (chase.gatePercent / 100));
+            // glowTrail holds each step slightly past the next step so two adjacent hardware LEDs overlap smoothly
+            const trailBoost = chase.mode === 'glowTrail' ? 1.55 : 1;
+            const gateMs = Math.max(
+              24,
+              Math.min(620, stepDurSec * 1000 * (chase.gatePercent / 100) * trailBoost)
+            );
             const restoreId = window.setTimeout(() => {
+              gateRestoreTimersRef.current[localBtn] = null;
               const latestTrack = tracksRef.current[selectedSampleRef.current];
               if (!latestTrack || shiftActiveRef.current) return;
               const latestChase = chaseSettingsRef.current;
@@ -573,11 +606,38 @@ export const App: React.FC = () => {
                 latestChase.midiOutChannel
               );
             }, gateMs);
-            gateRestoreTimersRef.current.push(restoreId);
-            if (gateRestoreTimersRef.current.length > 32) {
-              gateRestoreTimersRef.current.shift();
-            }
+            gateRestoreTimersRef.current[localBtn] = restoreId;
           }
+        }
+
+        // Physical Speed Dial LED collar beat pulse (CC 80) — lightweight 2-CC pulse per quarter note
+        if (chase.beatRingPulse && stepIdx % 4 === 0 && selectedOutputIdRef.current) {
+          if (dialRestoreTimerRef.current !== null) {
+            window.clearTimeout(dialRestoreTimerRef.current);
+            dialRestoreTimerRef.current = null;
+          }
+          const isDownbeat = stepIdx % 16 === 0;
+          const baseDialLed = Math.round(
+            (selectedAttrIndexRef.current / (KNOB_ATTRIBUTES.length - 1)) * 127
+          );
+          const pulseTarget = isDownbeat
+            ? baseDialLed > 96
+              ? 0
+              : 127
+            : baseDialLed > 82
+              ? Math.max(0, baseDialLed - 44)
+              : Math.min(127, baseDialLed + 44);
+
+          sendMidiCc(NOCTURN_MIDI.speedDialOut, pulseTarget, chase.midiOutChannel);
+          const pulseHoldMs = Math.max(48, Math.min(240, stepDurSec * 1000 * 0.72));
+          dialRestoreTimerRef.current = window.setTimeout(() => {
+            dialRestoreTimerRef.current = null;
+            if (shiftActiveRef.current) return;
+            const latestAttrLed = Math.round(
+              (selectedAttrIndexRef.current / (KNOB_ATTRIBUTES.length - 1)) * 127
+            );
+            sendMidiCc(NOCTURN_MIDI.speedDialOut, latestAttrLed, chaseSettingsRef.current.midiOutChannel);
+          }, pulseHoldMs);
         }
       }, delayMs);
 
@@ -608,8 +668,15 @@ export const App: React.FC = () => {
       window.clearInterval(intervalId);
       for (const id of visualTimersRef.current) window.clearTimeout(id);
       visualTimersRef.current = [];
-      for (const id of gateRestoreTimersRef.current) window.clearTimeout(id);
-      gateRestoreTimersRef.current = [];
+      for (let i = 0; i < gateRestoreTimersRef.current.length; i++) {
+        const id = gateRestoreTimersRef.current[i];
+        if (id !== null) window.clearTimeout(id);
+        gateRestoreTimersRef.current[i] = null;
+      }
+      if (dialRestoreTimerRef.current !== null) {
+        window.clearTimeout(dialRestoreTimerRef.current);
+        dialRestoreTimerRef.current = null;
+      }
     };
   }, [isPlaying, sendMidiCc, syncHardwareLeds]);
 
