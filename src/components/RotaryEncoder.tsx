@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { memo, useMemo, useRef, useState } from 'react';
 
 interface RotaryEncoderProps {
   label: string;
@@ -15,7 +15,7 @@ interface RotaryEncoderProps {
 
 const LED_COUNT = 11;
 
-export const RotaryEncoder: React.FC<RotaryEncoderProps> = ({
+const RotaryEncoderInner: React.FC<RotaryEncoderProps> = ({
   label,
   sublabel,
   value,
@@ -27,13 +27,27 @@ export const RotaryEncoder: React.FC<RotaryEncoderProps> = ({
   hasTouch = true,
   accentColor = 'amber',
 }) => {
-  const dragRef = useRef<{ startY: number; startVal: number } | null>(null);
+  const dragRef = useRef<{ startY: number; startVal: number; lastSent: number } | null>(null);
   const [dragging, setDragging] = useState(false);
 
   const dim = size === 'lg' ? 116 : 74;
   const center = dim / 2;
   const ledRadius = size === 'lg' ? 48 : 31;
   const knobSize = size === 'lg' ? 72 : 44;
+
+  // Precompute static LED coordinates once per size
+  const ledPositions = useMemo(
+    () =>
+      Array.from({ length: LED_COUNT }).map((_, i) => {
+        const deg = -135 + (i / (LED_COUNT - 1)) * 270 - 90;
+        const rad = (deg * Math.PI) / 180;
+        return {
+          cx: center + ledRadius * Math.cos(rad),
+          cy: center + ledRadius * Math.sin(rad),
+        };
+      }),
+    [center, ledRadius]
+  );
 
   // Sweep from -135deg (bottom-left) to +135deg (bottom-right)
   const angleDeg = -135 + (value / 127) * 270;
@@ -42,7 +56,7 @@ export const RotaryEncoder: React.FC<RotaryEncoderProps> = ({
   const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
-    dragRef.current = { startY: e.clientY, startVal: value };
+    dragRef.current = { startY: e.clientY, startVal: value, lastSent: value };
     setDragging(true);
     if (hasTouch) onTouchChange(true);
   };
@@ -52,8 +66,10 @@ export const RotaryEncoder: React.FC<RotaryEncoderProps> = ({
     const dy = dragRef.current.startY - e.clientY;
     const rawNext = Math.round(dragRef.current.startVal + dy * 0.85);
     const clamped = Math.max(0, Math.min(127, rawNext));
-    if (clamped !== value) {
-      onChange(clamped, clamped - value);
+    if (clamped !== dragRef.current.lastSent) {
+      const delta = clamped - dragRef.current.lastSent;
+      dragRef.current.lastSent = clamped;
+      onChange(clamped, delta);
     }
   };
 
@@ -88,9 +104,7 @@ export const RotaryEncoder: React.FC<RotaryEncoderProps> = ({
 
   const activeHex = accentColor === 'cyan' ? '#22d3ee' : '#f59e0b';
   const glowClass =
-    accentColor === 'cyan'
-      ? 'ring-2 ring-cyan-400/70 shadow-[0_0_16px_rgba(34,211,238,0.4)]'
-      : 'ring-2 ring-amber-400/70 shadow-[0_0_16px_rgba(245,158,11,0.35)]';
+    accentColor === 'cyan' ? 'ring-2 ring-cyan-400/70' : 'ring-2 ring-amber-400/70';
 
   return (
     <div
@@ -100,25 +114,17 @@ export const RotaryEncoder: React.FC<RotaryEncoderProps> = ({
       title="Drag vertically or scroll to adjust. Double-click to reset."
     >
       <div className="relative flex items-center justify-center" style={{ width: dim, height: dim }}>
-        {/* LED Collar Ring */}
+        {/* Lightweight SVG LED Collar Ring (no CSS drop-shadow filters to avoid paint/audio stalls) */}
         <svg width={dim} height={dim} className="pointer-events-none">
-          {Array.from({ length: LED_COUNT }).map((_, i) => {
-            const deg = -135 + (i / (LED_COUNT - 1)) * 270 - 90;
-            const rad = (deg * Math.PI) / 180;
-            const cx = center + ledRadius * Math.cos(rad);
-            const cy = center + ledRadius * Math.sin(rad);
+          {ledPositions.map((pos, i) => {
             const isOn = i < activeLeds || (value > 0 && i === 0);
             return (
               <circle
                 key={i}
-                cx={cx}
-                cy={cy}
-                r={size === 'lg' ? 3.4 : 2.3}
+                cx={pos.cx}
+                cy={pos.cy}
+                r={size === 'lg' ? 3.5 : 2.5}
                 fill={isOn ? activeHex : '#27272a'}
-                style={{
-                  filter: isOn ? `drop-shadow(0 0 4px ${activeHex})` : 'none',
-                  transition: 'fill 60ms linear',
-                }}
               />
             );
           })}
@@ -132,12 +138,11 @@ export const RotaryEncoder: React.FC<RotaryEncoderProps> = ({
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
           aria-label={label}
-          className={`absolute rounded-full bg-gradient-to-b from-zinc-700 via-zinc-800 to-zinc-900 border border-zinc-600/80 flex items-center justify-center cursor-ns-resize transition-shadow ${
-            touched || dragging ? glowClass : 'shadow-inner hover:border-zinc-400'
+          className={`absolute rounded-full bg-gradient-to-b from-zinc-700 via-zinc-800 to-zinc-900 border border-zinc-600/80 flex items-center justify-center cursor-ns-resize ${
+            touched || dragging ? glowClass : 'hover:border-zinc-400'
           }`}
           style={{ width: knobSize, height: knobSize }}
         >
-          {/* Knurled Inner Cap */}
           <div
             className="w-full h-full rounded-full relative flex items-start justify-center p-1.5"
             style={{ transform: `rotate(${angleDeg}deg)` }}
@@ -148,7 +153,6 @@ export const RotaryEncoder: React.FC<RotaryEncoderProps> = ({
               }`}
             />
           </div>
-          {/* Numeric readout inside knob */}
           <span
             className={`absolute font-mono tabular-nums pointer-events-none ${
               size === 'lg' ? 'text-xs font-semibold text-zinc-100' : 'text-[10px] font-medium text-zinc-300'
@@ -178,3 +182,5 @@ export const RotaryEncoder: React.FC<RotaryEncoderProps> = ({
     </div>
   );
 };
+
+export const RotaryEncoder = memo(RotaryEncoderInner);

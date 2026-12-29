@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { memo, useMemo, useState } from 'react';
 import { Activity, ArrowDownLeft, ArrowUpRight, Trash2 } from 'lucide-react';
 import type { SignalLogEntry } from '../types/autocrap';
 
@@ -8,7 +8,7 @@ interface SignalMonitorProps {
   interfaceMode: 'Midi' | 'Osc';
 }
 
-export const SignalMonitor: React.FC<SignalMonitorProps> = ({ logs, onClear, interfaceMode }) => {
+const SignalMonitorInner: React.FC<SignalMonitorProps> = ({ logs, onClear, interfaceMode }) => {
   const [filter, setFilter] = useState<'ALL' | 'IN' | 'OUT'>('ALL');
 
   const filtered = useMemo(() => {
@@ -95,3 +95,5 @@ export const SignalMonitor: React.FC<SignalMonitorProps> = ({ logs, onClear, int
     </div>
   );
 };
+
+export const SignalMonitor = memo(SignalMonitorInner);
